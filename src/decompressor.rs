@@ -212,8 +212,18 @@ pub(crate) fn reconstruct(
 
 /// Decompresses a single-channel Bioleptic-encoded byte slice back into `f32`.
 ///
+/// Multi-channel `BILX` containers are rejected with an error that names
+/// [`decompress_multi`](crate::decompress_multi) and
+/// [`decompress_channel`](crate::decompress_channel).
+///
 /// Reads and validates the header, then delegates to [`decompress_core`].
 pub fn decompress(bytes: &[u8]) -> Result<Vec<f32>, BiolepticError> {
+    if bytes.starts_with(&crate::BILX_MAGIC) {
+        return Err(BiolepticError::DecompressionError(
+            "this is a multi-channel BILX container; use decompress_multi or decompress_channel"
+                .to_string(),
+        ));
+    }
     let header = BiolepticHeader::from_bytes(bytes)?;
 
     let compressed_size = header.compressed_size as usize;

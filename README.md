@@ -13,6 +13,7 @@ Bioleptic is a biosignal compression library that shrinks physiological time-ser
 - **Wavelet-based** — CDF 9/7, CDF 5/3, Daubechies-4, and Symlet-4 transforms
 - **Tunable rate–distortion** — pick a quantization scale (or an explicit multiplier) to trade size against fidelity for a target PRD
 - **Multiple entropy coders** — Deflate, an adaptive binary rANS, and a significance-map coefficient model
+- **Multi-channel recordings** — equal-length channels share one stream, and correlated channels (such as ECG leads) are predicted from each other; any one channel can be decoded on its own
 - **Float32 and Float64 input** — f64 is downcast to f32 internally
 - **Cross-platform** — one core, with Rust, Python/NumPy, and JavaScript/WASM frontends
 - **Lightweight & dependency-light** — small footprint, suitable for embedded and edge use
@@ -79,6 +80,47 @@ const options = new CompressionOptions(
 const compressed = compressSignal(signal, options);  // Uint8Array
 const recovered = decompressSignal(compressed);       // Float32Array
 console.info("Recovered signal", recovered);
+```
+
+## Multi-channel recordings
+
+Equal-length channels (such as the leads of one ECG) can be stored in one stream. Where a channel can be predicted from channels stored before it, only the difference is coded, so correlated leads take less space together than compressed one by one. The prediction is lossless: each channel decodes exactly as it would if it had been compressed on its own.
+
+You can decode every channel, or a single channel by index. Decoding a single channel skips the others, except that the channels it is predicted from are partly decoded too. Channel 0 is never predicted, so it is always the cheapest to read. The multi-channel decoders also accept a single-channel stream, which reads as one channel.
+
+### Rust
+
+```rust
+let leads: Vec<&[f32]> = vec![&lead_i, &lead_ii, &lead_iii];
+
+let compressed = compress_multi(&leads, CompressionOptions::default())?;
+let all = decompress_multi(&compressed)?;            // Vec<Vec<f32>>, one per channel
+let lead_ii = decompress_channel(&compressed, 1)?;   // Vec<f32>, only channel 1
+```
+
+`compress_multi_to_prd(&leads, target_prd, options)` picks a quantization multiplier for each channel so every channel meets the PRD target.
+
+### Python
+
+```python
+from bioleptic import (
+    compress_multi_signal, decompress_multi_signal, decompress_channel_signal, CompressionOptions,
+)
+
+# A 2-D array shaped (n_channels, n_samples), or a list of equal-length 1-D arrays
+compressed = compress_multi_signal(leads, CompressionOptions("cdf97", 11, "low"))
+recovered  = decompress_multi_signal(compressed)          # float32 array, (n_channels, n_samples)
+lead_ii    = decompress_channel_signal(compressed, 1)     # float32 array, (n_samples,)
+```
+
+### JavaScript
+
+```js
+import { compressMultiSignal, decompressMultiSignal, decompressChannelSignal } from "bioleptic-js";
+
+const compressed = compressMultiSignal([leadI, leadII, leadIII], options);  // Uint8Array
+const recovered = decompressMultiSignal(compressed);                       // Float32Array[]
+const leadIIOnly = decompressChannelSignal(compressed, 1);                 // Float32Array
 ```
 
 ## License

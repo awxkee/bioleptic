@@ -53,6 +53,10 @@ pub(crate) enum MultiError {
     UnsupportedTransform(u8),
     UnsupportedFlag(u8),
     BadTransformData,
+    ChannelOutOfRange {
+        index: usize,
+        count: usize,
+    },
     Core(String),
 }
 impl std::fmt::Display for MultiError {
@@ -75,6 +79,9 @@ impl std::fmt::Display for MultiError {
             }
             MultiError::UnsupportedFlag(x) => write!(f, "unsupported flags {x:#x}"),
             MultiError::BadTransformData => f.write_str("malformed inter-channel transform data"),
+            MultiError::ChannelOutOfRange { index, count } => {
+                write!(f, "channel {index} requested, container has {count}")
+            }
             MultiError::Core(s) => write!(f, "channel codec error: {s}"),
         }
     }
@@ -400,7 +407,42 @@ pub(crate) fn decompress_multi_with<C: ChannelCore>(
     core: &C,
     bytes: &[u8],
 ) -> Result<Vec<Vec<f32>>, MultiError> {
-    let (header, transform_data, metas, payloads) = parse(bytes)?;
+    let parsed = parse(bytes)?;
+    let wanted = vec![true; parsed.2.len()];
+    decode_selected(core, parsed, &wanted)
+}
+
+/// Decompress only channel `index`. Channels it is predicted from, directly
+/// or through other channels, are entropy-decoded but not reconstructed;
+/// every other channel is skipped.
+pub(crate) fn decompress_channel_with<C: ChannelCore>(
+    core: &C,
+    bytes: &[u8],
+    index: usize,
+) -> Result<Vec<f32>, MultiError> {
+    let parsed = parse(bytes)?;
+    let count = parsed.2.len();
+    if index >= count {
+        return Err(MultiError::ChannelOutOfRange { index, count });
+    }
+    let mut wanted = vec![false; count];
+    wanted[index] = true;
+    let mut out = decode_selected(core, parsed, &wanted)?;
+    Ok(out.pop().expect("one channel was requested"))
+}
+
+/// Reconstruct the channels marked in `wanted`, returned in stored order.
+#[allow(clippy::type_complexity)]
+fn decode_selected<C: ChannelCore>(
+    core: &C,
+    (header, transform_data, metas, payloads): (
+        ContainerHeader,
+        &[u8],
+        Vec<ChannelMeta>,
+        Vec<&[u8]>,
+    ),
+    wanted: &[bool],
+) -> Result<Vec<Vec<f32>>, MultiError> {
     let (method, levels, length) = (
         header.compression_method,
         header.levels,
@@ -414,10 +456,28 @@ pub(crate) fn decompress_multi_with<C: ChannelCore>(
         ),
         _ => None,
     };
-    // Quantized subbands of decoded channels, kept for later references.
-    let mut decoded: Vec<Vec<Vec<i16>>> = Vec::with_capacity(metas.len());
-    let mut out = Vec::with_capacity(metas.len());
-    for (c, (meta, payload)) in metas.iter().zip(payloads.iter()).enumerate() {
+    // A wanted channel needs its references decoded first. References only
+    // name earlier channels, so one backward pass closes the set.
+    let mut needed = wanted.to_vec();
+    if let Some(table) = &table {
+        for c in (0..needed.len()).rev() {
+            if needed[c] {
+                for &(r, _) in table[c].iter().flatten() {
+                    needed[r as usize] = true;
+                }
+            }
+        }
+    }
+    let last = needed.iter().rposition(|&n| n).unwrap_or(0);
+    // Quantized subbands of decoded channels, kept for later references;
+    // empty for channels that were skipped.
+    let mut decoded: Vec<Vec<Vec<i16>>> = Vec::with_capacity(last + 1);
+    let mut out = Vec::with_capacity(wanted.iter().filter(|&&w| w).count());
+    for (c, (meta, payload)) in metas.iter().zip(payloads.iter()).enumerate().take(last + 1) {
+        if !needed[c] {
+            decoded.push(Vec::new());
+            continue;
+        }
         let mut subbands = core
             .decode_subbands(meta, payload, method, levels, length)
             .map_err(core_err)?;
@@ -434,10 +494,12 @@ pub(crate) fn decompress_multi_with<C: ChannelCore>(
                 interlead::inverse(values, refs, &sources);
             }
         }
-        out.push(
-            core.reconstruct(meta, &subbands, method, levels, length)
-                .map_err(core_err)?,
-        );
+        if wanted[c] {
+            out.push(
+                core.reconstruct(meta, &subbands, method, levels, length)
+                    .map_err(core_err)?,
+            );
+        }
         if table.is_some() {
             decoded.push(subbands);
         }

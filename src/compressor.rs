@@ -786,12 +786,45 @@ fn compress_multi_inner(
 }
 
 /// Decompresses a `BILX` multi-channel container into one `Vec<f32>` per channel.
+///
+/// A single-channel `BILP` stream is read as a container of one channel, so
+/// one reader handles both formats.
 pub fn decompress_multi(bytes: &[u8]) -> Result<Vec<Vec<f32>>, BiolepticError> {
+    if bytes.starts_with(&crate::BIOLEPTIC_MAGIC) {
+        return Ok(vec![crate::decompress(bytes)?]);
+    }
     let core = BiolepticCore {
         options: CompressionOptions::default(),
         multipliers: None,
     };
     decompress_multi_with(&core, bytes)
+        .map_err(|e| BiolepticError::DecompressionError(e.to_string()))
+}
+
+/// Decompresses one channel of a `BILX` multi-channel container.
+///
+/// Other channels are not reconstructed. Channel 0 is decoded on its own;
+/// a later channel coded with inter-lead prediction also needs the earlier
+/// channels it is predicted from entropy-decoded, so it may cost up to a
+/// full entropy decode of the channels before it. The result is the same as
+/// that channel's entry in [`decompress_multi`].
+///
+/// A single-channel `BILP` stream is read as a container of one channel:
+/// index 0 decodes it, any other index is an error.
+pub fn decompress_channel(bytes: &[u8], index: usize) -> Result<Vec<f32>, BiolepticError> {
+    if bytes.starts_with(&crate::BIOLEPTIC_MAGIC) {
+        if index != 0 {
+            return Err(BiolepticError::DecompressionError(format!(
+                "channel {index} requested, single-channel stream has 1"
+            )));
+        }
+        return crate::decompress(bytes);
+    }
+    let core = BiolepticCore {
+        options: CompressionOptions::default(),
+        multipliers: None,
+    };
+    crate::multichannel::decompress_channel_with(&core, bytes, index)
         .map_err(|e| BiolepticError::DecompressionError(e.to_string()))
 }
 
@@ -1047,6 +1080,49 @@ mod tests {
                 assert_eq!(&decompress(&compress(ch, opts).unwrap()).unwrap(), rec);
             }
         }
+    }
+
+    #[test]
+    fn test_decompress_channel_matches_multi() {
+        let leads = derived_leads(3000);
+        let channels: Vec<&[f32]> = leads.iter().map(|c| c.as_slice()).collect();
+        for coder in [EntropyCoder::Cmodel, EntropyCoder::Arans] {
+            let opts = CompressionOptions::from_method(CompressionMethod::Cdf97)
+                .with_multiplier(512.0)
+                .with_entropy_coder(coder);
+            let encoded = compress_multi(&channels, opts).unwrap();
+            if coder == EntropyCoder::Cmodel {
+                assert_eq!(encoded[17], 1, "exercise inter-lead references");
+            }
+            let all = decompress_multi(&encoded).unwrap();
+            for (i, expected) in all.iter().enumerate() {
+                assert_eq!(&decompress_channel(&encoded, i).unwrap(), expected);
+            }
+            assert!(decompress_channel(&encoded, channels.len()).is_err());
+        }
+
+        // A one-channel container, and a BILX stream given to `decompress`.
+        let opts = CompressionOptions::from_method(CompressionMethod::Cdf97).with_multiplier(512.0);
+        let one = compress_multi(&channels[..1], opts).unwrap();
+        assert_eq!(
+            decompress_channel(&one, 0).unwrap(),
+            decompress(&compress(channels[0], opts).unwrap()).unwrap()
+        );
+        let err = decompress(&one).unwrap_err().to_string();
+        assert!(err.contains("decompress_multi"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_readers_accept_single_channel_streams() {
+        let signal = generate_ppg(4000, 120., 80.);
+        let opts = CompressionOptions::from_method(CompressionMethod::Cdf97).with_multiplier(512.0);
+        let single = compress(&signal, opts).unwrap();
+        let expected = decompress(&single).unwrap();
+        assert_eq!(decompress_multi(&single).unwrap(), vec![expected.clone()]);
+        assert_eq!(decompress_channel(&single, 0).unwrap(), expected);
+        assert!(decompress_channel(&single, 1).is_err());
+        // A broken BILP stream still fails rather than panicking.
+        assert!(decompress_multi(&single[..crate::BIOLEPTIC_HEADER_SIZE - 1]).is_err());
     }
 
     #[test]

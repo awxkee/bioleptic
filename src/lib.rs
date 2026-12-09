@@ -40,7 +40,7 @@ mod multichannel;
 
 pub use compressor::{
     CompressionOptions, CutoffLevel, QuantizationScale, compress, compress_multi,
-    compress_multi_to_prd, compress_to_prd, decompress_multi,
+    compress_multi_to_prd, compress_to_prd, decompress_channel, decompress_multi,
 };
 pub use decompressor::decompress;
 pub use error::BiolepticError;

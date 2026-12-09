@@ -29,8 +29,9 @@
 
 use bioleptic::{
     CompressionMethod, CompressionOptions, CutoffLevel, EntropyCoder, QuantizationScale, compress,
-    decompress,
+    compress_multi, decompress, decompress_channel, decompress_multi,
 };
+use js_sys::Float32Array;
 use wasm_bindgen::prelude::*;
 
 /// Compression options. Construct with `new CompressionOptions(...)`.
@@ -159,4 +160,37 @@ pub fn compress_signal(
 #[wasm_bindgen(js_name = decompressSignal)]
 pub fn decompress_signal(data: &[u8]) -> Result<Vec<f32>, JsError> {
     decompress(data).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Compress equal-length channels (an array of `Float32Array`) into one
+/// multi-channel `Uint8Array`. Correlated channels (such as ECG leads) are
+/// predicted from each other, so they compress smaller together than one by one.
+#[wasm_bindgen(js_name = compressMultiSignal)]
+pub fn compress_multi_signal(
+    channels: Vec<Float32Array>,
+    options: Option<BiolpCompressionOptions>,
+) -> Result<Vec<u8>, JsError> {
+    let opts = options.map(|o| o.inner).unwrap_or_default();
+    let channels: Vec<Vec<f32>> = channels.iter().map(|c| c.to_vec()).collect();
+    let refs: Vec<&[f32]> = channels.iter().map(|c| c.as_slice()).collect();
+    compress_multi(&refs, opts).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Decompress a multi-channel `Uint8Array` into one `Float32Array` per
+/// channel. A single-channel stream gives an array of one.
+#[wasm_bindgen(js_name = decompressMultiSignal)]
+pub fn decompress_multi_signal(data: &[u8]) -> Result<Vec<Float32Array>, JsError> {
+    let channels = decompress_multi(data).map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(channels
+        .iter()
+        .map(|c| Float32Array::from(c.as_slice()))
+        .collect())
+}
+
+/// Decompress only channel `index` of a multi-channel `Uint8Array` into a
+/// `Float32Array`, without reconstructing the other channels. A
+/// single-channel stream has only channel 0.
+#[wasm_bindgen(js_name = decompressChannelSignal)]
+pub fn decompress_channel_signal(data: &[u8], index: usize) -> Result<Vec<f32>, JsError> {
+    decompress_channel(data, index).map_err(|e| JsError::new(&e.to_string()))
 }

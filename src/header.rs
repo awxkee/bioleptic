@@ -97,7 +97,7 @@ impl From<DataType> for u16 {
 pub const BIOLEPTIC_MAGIC: [u8; 4] = *b"BILP";
 
 pub const FORMAT_MAJOR: u8 = 1;
-pub const FORMAT_MINOR: u8 = 2;
+pub const FORMAT_MINOR: u8 = 3;
 /// Current format version.
 pub const BIOLEPTIC_VERSION: u16 = u16::from_le_bytes([FORMAT_MAJOR, FORMAT_MINOR]);
 

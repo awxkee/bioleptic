@@ -23,7 +23,7 @@ Bioleptic is a biosignal compression library that shrinks physiological time-ser
 2. Mean-centering + range normalization
 3. Multi-level DWT (CDF 9/7, CDF 5/3, Daubechies-4, or Symlet-4; depth scales with signal length)
 4. Quantization to `i16` with a configurable scale
-5. Detail-coefficient thresholding
+5. Optional detail-coefficient dead zone (`CutoffLevel::Medium`/`High`; off by default)
 6. Entropy coding (Deflate, adaptive rANS, or a significance-map coefficient model)
 
 ## Installation & Usage
@@ -72,7 +72,7 @@ const signal = new Float32Array([1.0, 2.0, 3.0, 4.0, 5.0, 1.0, 2.0, 3.0, 4.0, 5.
 
 const options = new CompressionOptions(
     CompressionMethod.Cdf97,
-    QuantizationScale.S11,
+    QuantizationScale.S10,
     CutoffLevel.Low,
 );
 

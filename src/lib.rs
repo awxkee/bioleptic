@@ -32,13 +32,15 @@ mod cmodel;
 mod compressor;
 mod decompressor;
 mod error;
+mod fft;
 mod header;
+mod interlead;
 mod mla;
 mod multichannel;
 
 pub use compressor::{
-    CompressionOptions, CutoffLevel, QuantizationScale, compress, compress_multi, compress_to_prd,
-    decompress_multi,
+    CompressionOptions, CutoffLevel, QuantizationScale, compress, compress_multi,
+    compress_multi_to_prd, compress_to_prd, decompress_multi,
 };
 pub use decompressor::decompress;
 pub use error::BiolepticError;

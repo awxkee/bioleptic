@@ -9,7 +9,6 @@ license = "BSD-3-Clause OR Apache-2.0"
 authors = ["Radzivon Bartoshyk"]
 documentation = "https://github.com/awxkee/bioleptic"
 categories = ["compression"]
-homepage = "https://github.com/awxkee/bioleptic"
 repository = "https://github.com/awxkee/bioleptic"
 exclude = ["*.jpg", "/assets", "*.png", "*.sh", "/assets/*"]
 include = ["/src/", "/README.md", "/LICENSE.md", "/LICENSE-APACHE.md"]

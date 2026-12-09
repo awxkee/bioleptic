@@ -8,7 +8,6 @@ license = "BSD-3-Clause OR Apache-2.0"
 authors = ["Radzivon Bartoshyk"]
 documentation = "https://github.com/awxkee/bioleptic"
 categories = ["compression"]
-homepage = "https://github.com/awxkee/bioleptic"
 repository = "https://github.com/awxkee/bioleptic"
 keywords = ["compression", "ppg", "ecg", "dsp"]
 rust-version = "1.89.0"

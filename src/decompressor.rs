@@ -32,13 +32,15 @@ use crate::{
     BIOLEPTIC_HEADER_SIZE, BiolepticError, BiolepticHeader, CompressionMethod, arans, cmodel,
 };
 use flate2::read::DeflateDecoder;
-use osclet::{BorderMode, DaubechiesFamily, DwtSize, MultiLevelDwtRef, Osclet, SymletFamily};
+use osclet::{
+    BorderMode, DaubechiesFamily, DwtExecutor, DwtSize, MultiLevelDwtRef, Osclet, SymletFamily,
+};
 use std::io::Read;
+use std::sync::Arc;
 
 /// Core decode: entropy-decode + dequantize + inverse DWT + denormalize, given
 /// the shared transform parameters and the per-channel normalization/fidelity
-/// numbers explicitly. Shared by single-channel `decompress` and the
-/// multi-channel container.
+/// numbers explicitly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decompress_core(
     payload: &[u8],
@@ -52,6 +54,47 @@ pub(crate) fn decompress_core(
     scale: u8,
     entropy_coder: EntropyCoder,
 ) -> Result<Vec<f32>, BiolepticError> {
+    check_scale(scale)?;
+    let lengths = subband_lengths(compression_method, dwt_levels, signal_length)?;
+    let subbands = entropy_decode(payload, entropy_coder, &lengths)?;
+    reconstruct(
+        &subbands,
+        compression_method,
+        dwt_levels,
+        signal_length,
+        min,
+        max,
+        mean,
+        quant_multiplier,
+    )
+}
+
+pub(crate) fn check_scale(scale: u8) -> Result<(), BiolepticError> {
+    if !(6..=12).contains(&scale) {
+        return Err(BiolepticError::DecompressionError(format!(
+            "Supported scales only [6, 12] but it was {scale}"
+        )));
+    }
+    Ok(())
+}
+
+fn dwt_worker(compression_method: CompressionMethod) -> Arc<dyn DwtExecutor<f32> + Send + Sync> {
+    match compression_method {
+        CompressionMethod::Cdf53 => Osclet::make_cdf53_f32(),
+        CompressionMethod::Cdf97 => Osclet::make_cdf97_f32(),
+        CompressionMethod::Db4 => {
+            Osclet::make_daubechies_f32(DaubechiesFamily::Db4, BorderMode::Wrap)
+        }
+        CompressionMethod::Sym4 => Osclet::make_symlet_f32(SymletFamily::Sym4, BorderMode::Wrap),
+    }
+}
+
+/// Validated subband lengths in storage order: [approximation, detail0..L-1].
+pub(crate) fn subband_lengths(
+    compression_method: CompressionMethod,
+    dwt_levels: usize,
+    signal_length: usize,
+) -> Result<Vec<usize>, BiolepticError> {
     if signal_length > i32::MAX as usize {
         return Err(BiolepticError::DecompressionError(format!(
             "Can't decompress data bigger than {}, but data was {}",
@@ -59,7 +102,6 @@ pub(crate) fn decompress_core(
             signal_length,
         )));
     }
-
     if dwt_levels > 10 {
         return Err(BiolepticError::DecompressionError(format!(
             "Max supported level is 10 but it was {}",
@@ -72,60 +114,35 @@ pub(crate) fn decompress_core(
             dwt_levels,
         )));
     }
-
-    if !(6..=12).contains(&scale) {
-        return Err(BiolepticError::DecompressionError(format!(
-            "Supported scales only [6, 12] but it was {scale}"
-        )));
-    }
-
-    let dwt_worker = match compression_method {
-        CompressionMethod::Cdf53 => Osclet::make_cdf53_f32(),
-        CompressionMethod::Cdf97 => Osclet::make_cdf97_f32(),
-        CompressionMethod::Db4 => {
-            Osclet::make_daubechies_f32(DaubechiesFamily::Db4, BorderMode::Wrap)
-        }
-        CompressionMethod::Sym4 => Osclet::make_symlet_f32(SymletFamily::Sym4, BorderMode::Wrap),
-    };
-
+    let dwt_worker = dwt_worker(compression_method);
+    // The encoder wrap-extends signals shorter than the filter to the filter
+    // length before the transform; the subband geometry follows that length.
+    let coded_length = signal_length.max(dwt_worker.filter_length());
     let mut levels_length: Vec<DwtSize> = vec![DwtSize::new(0); dwt_levels];
-    levels_length[0] = dwt_worker.dwt_size(signal_length);
-
+    levels_length[0] = dwt_worker.dwt_size(coded_length);
     for i in 1..dwt_levels {
-        let level_size = dwt_worker.dwt_size(levels_length[i - 1].approx_length);
-        levels_length[i] = level_size;
+        levels_length[i] = dwt_worker.dwt_size(levels_length[i - 1].approx_length);
     }
+    let mut lengths = Vec::with_capacity(dwt_levels + 1);
+    lengths.push(levels_length[dwt_levels - 1].approx_length);
+    lengths.extend(levels_length.iter().map(|l| l.details_length));
+    Ok(lengths)
+}
 
-    let rcp_scale = 1. / quant_multiplier;
-
-    // Entropy-decode the payload into the quantized coefficient stream, laid out
-    // as [approximation, detail0, detail1, ..., detail_{L-1}].
-    let quantized_data: Vec<i16> = match entropy_coder {
-        EntropyCoder::Cmodel => {
-            let mut lengths = Vec::with_capacity(dwt_levels + 1);
-            lengths.push(levels_length[dwt_levels - 1].approx_length);
-            for level in levels_length.iter() {
-                lengths.push(level.details_length);
-            }
-            let subbands = cmodel::decode_coeffs(payload, &lengths)
-                .map_err(|x| BiolepticError::DecompressionError(x.to_string()))?;
-            let total: usize = lengths.iter().sum();
-            let mut q = Vec::with_capacity(total);
-            for sb in subbands {
-                q.extend_from_slice(&sb);
-            }
-            q
-        }
+/// Entropy-decodes a payload into quantized subbands of the given lengths.
+pub(crate) fn entropy_decode(
+    payload: &[u8],
+    entropy_coder: EntropyCoder,
+    lengths: &[usize],
+) -> Result<Vec<Vec<i16>>, BiolepticError> {
+    match entropy_coder {
+        EntropyCoder::Cmodel => cmodel::decode_coeffs(payload, lengths)
+            .map_err(|x| BiolepticError::DecompressionError(x.to_string())),
         EntropyCoder::Deflate | EntropyCoder::Arans => {
             let decoded_data = match entropy_coder {
                 EntropyCoder::Deflate => {
                     let mut decoder = DeflateDecoder::new(payload);
                     let mut decoded_data = Vec::new();
-                    let total_out = decoder.total_out() as usize;
-                    decoded_data
-                        .try_reserve_exact(total_out)
-                        .map_err(|_| BiolepticError::OutOfMemoryError(total_out))?;
-                    decoded_data.resize(total_out, 0);
                     decoder
                         .read_to_end(&mut decoded_data)
                         .map_err(|x| BiolepticError::DecompressionError(x.to_string()))?;
@@ -135,35 +152,46 @@ pub(crate) fn decompress_core(
                     .map_err(|x| BiolepticError::DecompressionError(x.to_string()))?,
                 EntropyCoder::Cmodel => unreachable!(),
             };
-            decoded_data
+            let total: usize = lengths.iter().sum();
+            if decoded_data.len() / 2 < total {
+                return Err(BiolepticError::DecompressionError(format!(
+                    "Decoded {} coefficients, but {} were expected",
+                    decoded_data.len() / 2,
+                    total
+                )));
+            }
+            let mut values = decoded_data
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|x| i16::from_le_bytes([x[0], x[1]]))
-                .collect::<Vec<i16>>()
+                .map(|x| i16::from_le_bytes([x[0], x[1]]));
+            Ok(lengths
+                .iter()
+                .map(|&len| values.by_ref().take(len).collect())
+                .collect())
         }
-    };
-
-    let approx_length = levels_length[dwt_levels - 1].approx_length;
-
-    let mut details = vec![];
-    let mut details_start = approx_length;
-    for level in 0..dwt_levels {
-        let detail_level: Vec<f32> = quantized_data
-            [details_start..details_start + levels_length[level].details_length]
-            .iter()
-            .map(|&x| x as f32 * rcp_scale)
-            .collect();
-        details.push(detail_level);
-        details_start += levels_length[level].details_length;
     }
+}
 
-    let approximations: Vec<f32> = quantized_data[..approx_length]
-        .iter()
-        .map(|&x| x as f32 * rcp_scale)
-        .collect();
+/// Dequantize + inverse DWT + denormalize quantized subbands (storage order).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct(
+    subbands: &[Vec<i16>],
+    compression_method: CompressionMethod,
+    dwt_levels: usize,
+    signal_length: usize,
+    min: f32,
+    max: f32,
+    mean: f32,
+    quant_multiplier: f32,
+) -> Result<Vec<f32>, BiolepticError> {
+    let rcp_scale = 1. / quant_multiplier;
+    let dequantize =
+        |sb: &Vec<i16>| -> Vec<f32> { sb.iter().map(|&x| x as f32 * rcp_scale).collect() };
+    let approximations = dequantize(&subbands[0]);
+    let details: Vec<Vec<f32>> = subbands[1..=dwt_levels].iter().map(dequantize).collect();
 
-    let mut iwdt = dwt_worker
+    let mut iwdt = dwt_worker(compression_method)
         .multi_idwt(&MultiLevelDwtRef {
             approximations: &approximations,
             details: details.iter().map(|x| x.as_slice()).collect(),

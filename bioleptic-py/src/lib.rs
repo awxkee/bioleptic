@@ -48,11 +48,11 @@ impl BiolpCompressionOptions {
     ///
     /// * `method` — wavelet transform: `"cdf97"`, `"cdf53"`, `"db4"`, `"sym4"`.
     /// * `scale`  — quantization shift (DWT coeffs scaled by `1 << scale`); 6..=12.
-    /// * `cutoff` — detail-threshold aggressiveness: `"low"`, `"medium"`, `"high"`.
+    /// * `cutoff` — detail dead zone (`low` = none, the default): `"low"`, `"medium"`, `"high"`.
     /// * `coder`  — payload entropy coder: `"deflate"`, `"arans"`, `"cmodel"`, `"auto"`.
     /// * `quant_multiplier` — explicit coefficient multiplier; overrides `scale`.
     #[new]
-    #[pyo3(signature = (method = "cdf97", scale = 11, cutoff = "low", coder = None, quant_multiplier = None))]
+    #[pyo3(signature = (method = "cdf97", scale = 10, cutoff = "low", coder = None, quant_multiplier = None))]
     fn new(
         method: &str,
         scale: u8,

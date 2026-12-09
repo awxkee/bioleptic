@@ -1,6 +1,13 @@
 #![no_main]
 
+// Fuzz the real coder rather than a copy that can drift out of date.
+#[allow(dead_code)]
+#[path = "../../src/cmodel.rs"]
 mod cmodel_enc;
+// cmodel's encoder uses the crate's FFT for its long-term predictor search.
+#[allow(dead_code)]
+#[path = "../../src/fft.rs"]
+mod fft;
 
 use libfuzzer_sys::fuzz_target;
 

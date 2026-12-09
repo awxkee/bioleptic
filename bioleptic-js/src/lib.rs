@@ -102,7 +102,7 @@ impl BiolpCompressionOptions {
     ///
     /// * `method` — wavelet transform.
     /// * `scale` — quantization shift (used when `quantMultiplier` is absent).
-    /// * `cutoff` — detail-threshold aggressiveness.
+    /// * `cutoff` — detail dead zone (`low` = none, the default).
     /// * `entropyCoder` — payload coder; omit / pass `undefined` for `auto`.
     /// * `quantMultiplier` — explicit coefficient multiplier; overrides `scale`
     ///   so you can hit a precise PRD target instead of the power-of-two grid.

@@ -27,12 +27,17 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::FORMAT_MAJOR;
+use crate::interlead;
 
 pub const BILX_MAGIC: [u8; 4] = *b"BILX";
 pub const BILX_MAJOR: u8 = 1;
-pub const BILX_MINOR: u8 = 0;
+pub const BILX_MINOR: u8 = 1;
 pub const BILX_VERSION: u16 = u16::from_ne_bytes([BILX_MAJOR, BILX_MINOR]);
 pub(crate) const CHANNEL_META_SIZE: usize = 24;
+/// Channels coded independently.
+const TRANSFORM_NONE: u8 = 0;
+/// Inter-lead prediction of quantized subbands (see `interlead`).
+const TRANSFORM_INTERLEAD: u8 = 1;
 
 #[derive(Debug)]
 pub(crate) enum MultiError {
@@ -47,6 +52,7 @@ pub(crate) enum MultiError {
     BadVersion(u16),
     UnsupportedTransform(u8),
     UnsupportedFlag(u8),
+    BadTransformData,
     Core(String),
 }
 impl std::fmt::Display for MultiError {
@@ -68,6 +74,7 @@ impl std::fmt::Display for MultiError {
                 write!(f, "unsupported inter-channel transform {t}")
             }
             MultiError::UnsupportedFlag(x) => write!(f, "unsupported flags {x:#x}"),
+            MultiError::BadTransformData => f.write_str("malformed inter-channel transform data"),
             MultiError::Core(s) => write!(f, "channel codec error: {s}"),
         }
     }
@@ -171,31 +178,54 @@ impl ContainerHeader {
 
 /// The per-channel codec, decoupled from the container so the framing can be
 /// validated without the wavelet backend. The real crate implements this over
-/// `compressor::compress_core` / `decompressor::decompress_core`.
+/// the compressor / decompressor stages. Channels meet in the quantized
+/// subband domain, between `quantize` and `encode_subbands`.
 pub(crate) trait ChannelCore {
     type Err: std::fmt::Display;
-    fn encode(
+    /// Transform + quantize: the channel's meta (without `compressed_size`)
+    /// and its quantized subbands in storage order.
+    fn quantize(
         &self,
+        channel: usize,
         data: &[f32],
         method: [u8; 4],
         levels: u8,
-    ) -> Result<(ChannelMeta, Vec<u8>), Self::Err>;
-    fn decode(
+    ) -> Result<(ChannelMeta, Vec<Vec<i16>>), Self::Err>;
+    fn encode_subbands(
+        &self,
+        meta: &ChannelMeta,
+        subbands: &[Vec<i16>],
+    ) -> Result<Vec<u8>, Self::Err>;
+    fn decode_subbands(
         &self,
         meta: &ChannelMeta,
         payload: &[u8],
         method: [u8; 4],
         levels: u8,
         signal_length: u32,
+    ) -> Result<Vec<Vec<i16>>, Self::Err>;
+    fn reconstruct(
+        &self,
+        meta: &ChannelMeta,
+        subbands: &[Vec<i16>],
+        method: [u8; 4],
+        levels: u8,
+        signal_length: u32,
     ) -> Result<Vec<f32>, Self::Err>;
 }
 
-fn assemble(header: &ContainerHeader, metas: &[ChannelMeta], payloads: &[Vec<u8>]) -> Vec<u8> {
+fn assemble(
+    header: &ContainerHeader,
+    transform_data: &[u8],
+    metas: &[ChannelMeta],
+    payloads: &[Vec<u8>],
+) -> Vec<u8> {
     let body: usize = payloads.iter().map(|p| p.len()).sum();
-    let mut out =
-        Vec::with_capacity(CONTAINER_HEADER_SIZE + metas.len() * CHANNEL_META_SIZE + body);
+    let mut out = Vec::with_capacity(
+        CONTAINER_HEADER_SIZE + transform_data.len() + metas.len() * CHANNEL_META_SIZE + body,
+    );
     out.extend_from_slice(&header.to_bytes());
-    // transform_data would go here for modes >= 1 (transform_data_len == 0 for mode 0)
+    out.extend_from_slice(transform_data);
     for m in metas {
         out.extend_from_slice(&m.to_bytes());
     }
@@ -205,11 +235,16 @@ fn assemble(header: &ContainerHeader, metas: &[ChannelMeta], payloads: &[Vec<u8>
     out
 }
 
-/// Parse into header + metas + borrowed payload slices.
+/// Parse into header + transform data + metas + borrowed payload slices.
 #[allow(clippy::type_complexity)]
-fn parse(bytes: &[u8]) -> Result<(ContainerHeader, Vec<ChannelMeta>, Vec<&[u8]>), MultiError> {
+fn parse(
+    bytes: &[u8],
+) -> Result<(ContainerHeader, &[u8], Vec<ChannelMeta>, Vec<&[u8]>), MultiError> {
     let header = ContainerHeader::from_bytes(bytes)?;
-    if header.inter_channel_transform != 0 {
+    if !matches!(
+        header.inter_channel_transform,
+        TRANSFORM_NONE | TRANSFORM_INTERLEAD
+    ) {
         return Err(MultiError::UnsupportedTransform(
             header.inter_channel_transform,
         ));
@@ -223,6 +258,9 @@ fn parse(bytes: &[u8]) -> Result<(ContainerHeader, Vec<ChannelMeta>, Vec<&[u8]>)
     }
     let mut pos = CONTAINER_HEADER_SIZE
         .checked_add(header.transform_data_len as usize)
+        .ok_or(MultiError::Truncated)?;
+    let transform_data = bytes
+        .get(CONTAINER_HEADER_SIZE..pos)
         .ok_or(MultiError::Truncated)?;
     let metas_end = pos
         .checked_add(
@@ -250,7 +288,7 @@ fn parse(bytes: &[u8]) -> Result<(ContainerHeader, Vec<ChannelMeta>, Vec<&[u8]>)
         payloads.push(&bytes[pos..end]);
         pos = end;
     }
-    Ok((header, metas, payloads))
+    Ok((header, transform_data, metas, payloads))
 }
 
 /// Compress equal-length channels. Errors (does not pad) on length mismatch.
@@ -275,27 +313,86 @@ pub(crate) fn compress_multi_with<C: ChannelCore>(
         }
     }
     let mut metas = Vec::with_capacity(channels.len());
-    let mut payloads = Vec::with_capacity(channels.len());
-    for c in channels {
-        let (mut meta, payload) = core
-            .encode(c, method, levels)
+    let mut quantized = Vec::with_capacity(channels.len());
+    for (i, c) in channels.iter().enumerate() {
+        let (meta, subbands) = core
+            .quantize(i, c, method, levels)
             .map_err(|e| MultiError::Core(e.to_string()))?;
-        meta.compressed_size = payload.len() as u32; // container owns the boundary
         metas.push(meta);
-        payloads.push(payload);
+        quantized.push(subbands);
+    }
+
+    // Inter-lead prediction. A channel keeps its references only if they
+    // shrink its actual coded size (references and all); the transform is
+    // used only if some channel keeps any and its table fits the header's
+    // u16 length field.
+    let same_geometry = quantized.iter().all(|q| {
+        q.len() == quantized[0].len()
+            && q.iter().zip(&quantized[0]).all(|(a, b)| a.len() == b.len())
+    });
+    let mut payloads = Vec::with_capacity(channels.len());
+    for (meta, subbands) in metas.iter().zip(&quantized) {
+        payloads.push(
+            core.encode_subbands(meta, subbands)
+                .map_err(|e| MultiError::Core(e.to_string()))?,
+        );
+    }
+    let mut transform = TRANSFORM_NONE;
+    let mut transform_data = Vec::new();
+    if quantized.len() > 1 && same_geometry {
+        let mut table = interlead::choose(&quantized);
+        let mut predicted_payloads = payloads.clone();
+        for c in 1..quantized.len() {
+            if table[c].iter().all(|refs| refs.is_empty()) {
+                continue;
+            }
+            let residuals: Vec<Vec<i16>> = quantized[c]
+                .iter()
+                .zip(&table[c])
+                .enumerate()
+                .map(|(sb, (x, refs))| {
+                    let sources: Vec<&[i16]> = refs
+                        .iter()
+                        .map(|&(r, _)| quantized[r as usize][sb].as_slice())
+                        .collect();
+                    interlead::forward(x, refs, &sources)
+                })
+                .collect();
+            let payload = core
+                .encode_subbands(&metas[c], &residuals)
+                .map_err(|e| MultiError::Core(e.to_string()))?;
+            let side: usize = table[c].iter().map(|r| interlead::side_bytes(r)).sum();
+            if payload.len() + side < payloads[c].len() {
+                predicted_payloads[c] = payload;
+            } else {
+                table[c].iter_mut().for_each(|refs| refs.clear());
+            }
+        }
+        let data = interlead::serialize(&table);
+        let saved: usize = payloads.iter().map(|p| p.len()).sum::<usize>()
+            - predicted_payloads.iter().map(|p| p.len()).sum::<usize>();
+        if !interlead::is_identity(&table) && data.len() <= u16::MAX as usize && data.len() < saved
+        {
+            transform = TRANSFORM_INTERLEAD;
+            transform_data = data;
+            payloads = predicted_payloads;
+        }
+    }
+    for (meta, payload) in metas.iter_mut().zip(&payloads) {
+        meta.compressed_size = payload.len() as u32; // container owns the boundary
     }
     let header = ContainerHeader {
         n_channels: channels.len() as u16,
         signal_length: len as u32,
         compression_method: method,
         levels,
-        inter_channel_transform: 0,
+        inter_channel_transform: transform,
         flags: 0,
         data_type,
-        transform_data_len: 0,
+        transform_data_len: transform_data.len() as u16,
         reserved: [0; 8],
     };
-    Ok(assemble(&header, &metas, &payloads))
+    Ok(assemble(&header, &transform_data, &metas, &payloads))
 }
 
 /// Decompress all channels back to `Vec<Vec<f32>>` in stored order.
@@ -303,19 +400,47 @@ pub(crate) fn decompress_multi_with<C: ChannelCore>(
     core: &C,
     bytes: &[u8],
 ) -> Result<Vec<Vec<f32>>, MultiError> {
-    let (header, metas, payloads) = parse(bytes)?;
+    let (header, transform_data, metas, payloads) = parse(bytes)?;
+    let (method, levels, length) = (
+        header.compression_method,
+        header.levels,
+        header.signal_length,
+    );
+    let core_err = |e: C::Err| MultiError::Core(e.to_string());
+    let table = match header.inter_channel_transform {
+        TRANSFORM_INTERLEAD => Some(
+            interlead::parse(transform_data, metas.len(), levels as usize + 1)
+                .map_err(|_| MultiError::BadTransformData)?,
+        ),
+        _ => None,
+    };
+    // Quantized subbands of decoded channels, kept for later references.
+    let mut decoded: Vec<Vec<Vec<i16>>> = Vec::with_capacity(metas.len());
     let mut out = Vec::with_capacity(metas.len());
-    for (meta, payload) in metas.iter().zip(payloads.iter()) {
+    for (c, (meta, payload)) in metas.iter().zip(payloads.iter()).enumerate() {
+        let mut subbands = core
+            .decode_subbands(meta, payload, method, levels, length)
+            .map_err(core_err)?;
+        if let Some(table) = &table {
+            if subbands.len() != table[c].len() {
+                return Err(MultiError::BadTransformData);
+            }
+            for (sb, values) in subbands.iter_mut().enumerate() {
+                let refs = &table[c][sb];
+                let sources: Vec<&[i16]> = refs
+                    .iter()
+                    .map(|&(r, _)| decoded[r as usize][sb].as_slice())
+                    .collect();
+                interlead::inverse(values, refs, &sources);
+            }
+        }
         out.push(
-            core.decode(
-                meta,
-                payload,
-                header.compression_method,
-                header.levels,
-                header.signal_length,
-            )
-            .map_err(|e| MultiError::Core(e.to_string()))?,
+            core.reconstruct(meta, &subbands, method, levels, length)
+                .map_err(core_err)?,
         );
+        if table.is_some() {
+            decoded.push(subbands);
+        }
     }
     Ok(out)
 }

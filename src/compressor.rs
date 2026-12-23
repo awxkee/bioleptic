@@ -26,12 +26,14 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::decompressor::dwt_worker;
 use crate::header::EntropyCoder;
+use crate::mla::fmla;
 use crate::multichannel::{ChannelCore, ChannelMeta, compress_multi_with, decompress_multi_with};
 use crate::{BiolepticError, BiolepticHeader, CompressionMethod, DataType, arans, cmodel};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use osclet::{BorderMode, DaubechiesFamily, Osclet, SymletFamily};
+use osclet::MultiLevelDwtRef;
 use std::io::Write;
 
 /// Dead zone applied to quantized detail coefficients: values whose magnitude
@@ -174,13 +176,13 @@ impl CompressionOptions {
     }
 }
 
-fn threshold(details: &mut [i16], scale: QuantizationScale, cutoff_level: CutoffLevel) {
+fn threshold(scale: QuantizationScale, cutoff_level: CutoffLevel) -> u16 {
     let factor = match cutoff_level {
-        CutoffLevel::Low => return,
+        CutoffLevel::Low => return 0,
         CutoffLevel::Medium => 3,
         CutoffLevel::High => 7,
     };
-    let threshold = factor
+    factor
         * match scale {
             QuantizationScale::S6 => 0,
             QuantizationScale::S7 => 0,
@@ -189,12 +191,16 @@ fn threshold(details: &mut [i16], scale: QuantizationScale, cutoff_level: Cutoff
             QuantizationScale::S10 => 2,
             QuantizationScale::S11 => 2,
             QuantizationScale::S12 => 3,
-        };
-    for det in details.iter_mut() {
-        if det.unsigned_abs() < threshold {
-            *det = 0;
         }
-    }
+}
+
+#[inline]
+fn quantize(x: f32, multiplier: f32, cutoff: u16) -> i16 {
+    let q = (x * multiplier)
+        .round()
+        .min(i16::MAX as f32)
+        .max(i16::MIN as f32) as i16;
+    if q.unsigned_abs() < cutoff { 0 } else { q }
 }
 
 fn compute_max_levels(signal_len: usize, filter_length: usize) -> usize {
@@ -220,30 +226,9 @@ pub(crate) fn pick_levels(signal_len: usize, method: CompressionMethod) -> usize
     } else if signal_len < 80 {
         4
     } else {
-        let dwt_worker = match method {
-            CompressionMethod::Cdf53 => Osclet::make_cdf53_f32(),
-            CompressionMethod::Cdf97 => Osclet::make_cdf97_f32(),
-            CompressionMethod::Db4 => {
-                Osclet::make_daubechies_f32(DaubechiesFamily::Db4, BorderMode::Wrap)
-            }
-            CompressionMethod::Sym4 => {
-                Osclet::make_symlet_f32(SymletFamily::Sym4, BorderMode::Wrap)
-            }
-        };
+        let dwt_worker = dwt_worker(method);
         compute_max_levels(signal_len, dwt_worker.filter_length())
     }
-}
-
-/// Per-channel compression result without the framing header. The single-channel
-/// wrapper turns this into a `BiolepticHeader` + payload; the multi-channel
-/// container stores the numeric fields per channel and shares the rest.
-pub(crate) struct CoreOut {
-    pub min: f32,
-    pub max: f32,
-    pub mean: f32,
-    pub quant_multiplier: f32,
-    pub entropy_coder: u8,
-    pub payload: Vec<u8>,
 }
 
 /// One channel after transform + quantization, before entropy coding.
@@ -256,25 +241,6 @@ pub(crate) struct QuantizedChannel {
     pub entropy_coder: EntropyCoder,
     /// Quantized subbands in storage order: [approximation, detail0..L-1].
     pub subbands: Vec<Vec<i16>>,
-}
-
-/// Core transform + quantize + entropy-code, given a precomputed `level`.
-/// Contains everything the old `compress` did except building the header.
-pub(crate) fn compress_core(
-    data: &[f32],
-    options: CompressionOptions,
-    level: usize,
-) -> Result<CoreOut, BiolepticError> {
-    let q = quantize_core(data, options, level)?;
-    let payload = entropy_encode(&q.subbands, q.entropy_coder)?;
-    Ok(CoreOut {
-        min: q.min,
-        max: q.max,
-        mean: q.mean,
-        quant_multiplier: q.quant_multiplier,
-        entropy_coder: q.entropy_coder.into(),
-        payload,
-    })
 }
 
 /// Entropy-codes quantized subbands (storage order) with `entropy_coder`.
@@ -352,20 +318,16 @@ fn quantize_transformed(
     multiplier: f32,
     options: CompressionOptions,
 ) -> QuantizedChannel {
-    let quantize = |x: &f32| {
-        (x * multiplier)
-            .round()
-            .min(i16::MAX as f32)
-            .max(i16::MIN as f32) as i16
-    };
-    let mut subbands: Vec<Vec<i16>> = t
+    let cutoff = threshold(options.scale, options.cutoff_level);
+    let subbands = t
         .subbands
         .iter()
-        .map(|sb| sb.iter().map(quantize).collect())
+        .enumerate()
+        .map(|(i, sb)| {
+            let cut = if i == 0 { 0 } else { cutoff };
+            sb.iter().map(|&x| quantize(x, multiplier, cut)).collect()
+        })
         .collect();
-    for level_details in subbands.iter_mut().skip(1) {
-        threshold(level_details, options.scale, options.cutoff_level);
-    }
     QuantizedChannel {
         min: t.min,
         max: t.max,
@@ -411,14 +373,7 @@ pub(crate) fn transform_core(
         working_data.fill(0.);
     }
 
-    let dwt_worker = match options.method {
-        CompressionMethod::Cdf53 => Osclet::make_cdf53_f32(),
-        CompressionMethod::Cdf97 => Osclet::make_cdf97_f32(),
-        CompressionMethod::Db4 => {
-            Osclet::make_daubechies_f32(DaubechiesFamily::Db4, BorderMode::Wrap)
-        }
-        CompressionMethod::Sym4 => Osclet::make_symlet_f32(SymletFamily::Sym4, BorderMode::Wrap),
-    };
+    let dwt_worker = dwt_worker(options.method);
 
     if working_data.len() < dwt_worker.filter_length() {
         let target_len = dwt_worker.filter_length();
@@ -436,24 +391,15 @@ pub(crate) fn transform_core(
         .multi_dwt(&working_data, level)
         .map_err(|x| BiolepticError::UnderlyingDwtError(x.to_string()))?;
 
-    if dwt.levels.is_empty() {
-        return Err(BiolepticError::UnderlyingDwtError(
+    let mut levels = dwt.levels;
+    let mut subbands = Vec::with_capacity(1 + levels.len());
+    let last = levels.last_mut().ok_or_else(|| {
+        BiolepticError::UnderlyingDwtError(
             "Internal DWT returned zero levels, what shouldn't happen".to_string(),
-        ));
-    }
-
-    let last_dwt_level = match dwt.levels.last() {
-        None => {
-            return Err(BiolepticError::UnderlyingDwtError(
-                "Internal DWT returned zero levels, what shouldn't happen".to_string(),
-            ));
-        }
-        Some(v) => v,
-    };
-
-    let mut subbands = Vec::with_capacity(1 + dwt.levels.len());
-    subbands.push(last_dwt_level.approximations.clone());
-    subbands.extend(dwt.levels.iter().map(|l| l.details.clone()));
+        )
+    })?;
+    subbands.push(std::mem::take(&mut last.approximations));
+    subbands.extend(levels.into_iter().map(|l| l.details));
 
     Ok(TransformedChannel {
         min: v_min,
@@ -465,6 +411,7 @@ pub(crate) fn transform_core(
 
 /// PRD with the mean removed (PRDN), in percent; non-finite samples of
 /// `orig` are compared as the encoder substitutes them.
+#[cfg(test)]
 fn prdn(orig: &[f32], rec: &[f32]) -> f64 {
     let n = orig.len() as f64;
     let mean = orig.iter().map(|&x| sanitize(x) as f64).sum::<f64>() / n;
@@ -494,19 +441,42 @@ pub(crate) fn find_multiplier(
     options: CompressionOptions,
     level: usize,
 ) -> Result<f32, BiolepticError> {
-    let meets = |m: f32| -> Result<bool, BiolepticError> {
-        let q = quantize_transformed(t, m, options);
-        let rec = crate::decompressor::reconstruct(
-            &q.subbands,
-            options.method,
-            level,
-            data.len(),
-            q.min,
-            q.max,
-            q.mean,
-            m,
-        )?;
-        Ok(prdn(data, &rec) <= target_prd)
+    // Only the numerator varies with the trial multiplier.
+    let clean: Vec<f64> = data.iter().map(|&x| sanitize(x) as f64).collect();
+    let mean = clean.iter().sum::<f64>() / clean.len() as f64;
+    let den = clean.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+    let worker = dwt_worker(options.method);
+    let cutoff = threshold(options.scale, options.cutoff_level);
+    let mut bands: Vec<Vec<f32>> = t.subbands.iter().map(|b| vec![0.; b.len()]).collect();
+    let mut meets = |m: f32| -> Result<bool, BiolepticError> {
+        // Fuse quantization, cutoff and dequantization in reusable storage.
+        let inv = 1.0 / m;
+        for (i, (band, src)) in bands.iter_mut().zip(&t.subbands).enumerate() {
+            let cut = if i == 0 { 0 } else { cutoff };
+            for (y, &x) in band.iter_mut().zip(src) {
+                *y = quantize(x, m, cut) as f32 * inv;
+            }
+        }
+        let rec = worker
+            .multi_idwt(&MultiLevelDwtRef {
+                approximations: &bands[0],
+                details: bands[1..=level].iter().map(Vec::as_slice).collect(),
+            })
+            .map_err(|e| BiolepticError::UnderlyingDwtError(e.to_string()))?;
+        if den == 0.0 {
+            return Ok(0.0 <= target_prd);
+        }
+        let range = t.max - t.min;
+        let mut num = 0.0;
+        for (&x, &v) in clean.iter().zip(&rec) {
+            let y = fmla(v + t.mean, range, t.min);
+            num += (x - y as f64).powi(2);
+        }
+        // The decoder pads any missing tail with zero after denormalizing.
+        for &x in clean.iter().skip(rec.len()) {
+            num += x * x;
+        }
+        Ok((num / den).sqrt() * 100.0 <= target_prd)
     };
     // Multipliers 2^0 .. 2^20; past that every coefficient saturates i16.
     let mut passing = None;
@@ -563,26 +533,35 @@ pub fn compress(data: &[f32], options: CompressionOptions) -> Result<Vec<u8>, Bi
     check_input_length(data.len())?;
 
     let level = pick_levels(data.len(), options.method);
-    let core = compress_core(data, options, level)?;
+    let q = quantize_core(data, options, level)?;
+    encode_single(q, data.len(), options, level)
+}
 
+fn encode_single(
+    q: QuantizedChannel,
+    len: usize,
+    options: CompressionOptions,
+    level: usize,
+) -> Result<Vec<u8>, BiolepticError> {
+    let payload = entropy_encode(&q.subbands, q.entropy_coder)?;
     let header = BiolepticHeader::new(
         DataType::Float32,
         options.method,
         level as u8,
         options.scale,
-        data.len() as u32,
-        core.min,
-        core.max,
-        core.mean,
-        core.payload.len() as u32,
-        EntropyCoder::try_from(core.entropy_coder)?,
-        core.quant_multiplier,
-    );
-
-    let mut header_bytes = header.to_bytes().to_vec();
-    header_bytes.extend_from_slice(&core.payload);
-
-    Ok(header_bytes)
+        len as u32,
+        q.min,
+        q.max,
+        q.mean,
+        payload.len() as u32,
+        q.entropy_coder,
+        q.quant_multiplier,
+    )
+    .to_bytes();
+    let mut bytes = Vec::with_capacity(header.len() + payload.len());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
 }
 
 /// Compresses at the coarsest multiplier whose reconstruction PRD is `<= target_prd`.
@@ -603,11 +582,11 @@ pub fn compress_to_prd(
     let level = pick_levels(data.len(), options.method);
     let t = transform_core(data, options, level)?;
     let multiplier = find_multiplier(data, &t, target_prd, options, level)?;
-    compress(data, options.with_multiplier(multiplier))
+    let q = quantize_transformed(&t, multiplier, options);
+    encode_single(q, data.len(), options, level)
 }
 
-/// Adapter implementing the container's per-channel codec over `compress_core` /
-/// `decompress_core`.
+/// Per-channel codec for the multichannel container.
 struct BiolepticCore {
     options: CompressionOptions,
     /// Per-channel quantization multipliers; `None` uses `options` for all.
@@ -1229,6 +1208,31 @@ mod tests {
         BiolepticHeader::from_bytes(encoded)
             .unwrap()
             .quant_multiplier()
+    }
+
+    #[test]
+    fn prd_trials_match_the_framed_codec_at_the_target_boundary() {
+        let mut data = generate_ppg(1001, 125., 70.);
+        data[3] = f32::NAN;
+        for method in [
+            CompressionMethod::Cdf97,
+            CompressionMethod::Cdf53,
+            CompressionMethod::Db4,
+            CompressionMethod::Sym4,
+        ] {
+            for cutoff in [CutoffLevel::Low, CutoffLevel::Medium, CutoffLevel::High] {
+                let opts = CompressionOptions::from_method(method).with_cutoff_level(cutoff);
+                let level = pick_levels(data.len(), method);
+                let t = transform_core(&data, opts, level).unwrap();
+                let pass = compress(&data, opts.with_multiplier(256.)).unwrap();
+                let target = prdn(&data, &decompress(&pass).unwrap());
+                let m = find_multiplier(&data, &t, target, opts, level).unwrap();
+                assert!(m <= 256.);
+                let actual = compress_to_prd(&data, target, opts).unwrap();
+                assert_eq!(actual, compress(&data, opts.with_multiplier(m)).unwrap());
+                assert!(prdn(&data, &decompress(&actual).unwrap()) <= target);
+            }
+        }
     }
 
     #[test]

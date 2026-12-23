@@ -298,6 +298,18 @@ fn parse(
     Ok((header, transform_data, metas, payloads))
 }
 
+fn sources<'a>(
+    refs: &[interlead::Ref],
+    channels: &'a [Vec<Vec<i16>>],
+    sb: usize,
+) -> [&'a [i16]; interlead::MAX_REFS] {
+    let mut out: [&[i16]; interlead::MAX_REFS] = [&[]; interlead::MAX_REFS];
+    for (dst, &(r, _)) in out.iter_mut().zip(refs) {
+        *dst = &channels[r as usize][sb];
+    }
+    out
+}
+
 /// Compress equal-length channels. Errors (does not pad) on length mismatch.
 pub(crate) fn compress_multi_with<C: ChannelCore>(
     core: &C,
@@ -348,41 +360,41 @@ pub(crate) fn compress_multi_with<C: ChannelCore>(
     let mut transform_data = Vec::new();
     if quantized.len() > 1 && same_geometry {
         let mut table = interlead::choose(&quantized);
-        let mut predicted_payloads = payloads.clone();
+        // References only point backwards. Transform in reverse channel
+        // order so every source is still original when it is read.
+        for c in (1..quantized.len()).rev() {
+            let (previous, current) = quantized.split_at_mut(c);
+            for (sb, (x, refs)) in current[0].iter_mut().zip(&table[c]).enumerate() {
+                if !refs.is_empty() {
+                    interlead::forward(x, refs, &sources(refs, previous, sb));
+                }
+            }
+        }
+        let mut predicted_payloads = Vec::new();
+        let mut saved = 0;
         for c in 1..quantized.len() {
             if table[c].iter().all(|refs| refs.is_empty()) {
                 continue;
             }
-            let residuals: Vec<Vec<i16>> = quantized[c]
-                .iter()
-                .zip(&table[c])
-                .enumerate()
-                .map(|(sb, (x, refs))| {
-                    let sources: Vec<&[i16]> = refs
-                        .iter()
-                        .map(|&(r, _)| quantized[r as usize][sb].as_slice())
-                        .collect();
-                    interlead::forward(x, refs, &sources)
-                })
-                .collect();
             let payload = core
-                .encode_subbands(&metas[c], &residuals)
+                .encode_subbands(&metas[c], &quantized[c])
                 .map_err(|e| MultiError::Core(e.to_string()))?;
             let side: usize = table[c].iter().map(|r| interlead::side_bytes(r)).sum();
             if payload.len() + side < payloads[c].len() {
-                predicted_payloads[c] = payload;
+                saved += payloads[c].len() - payload.len();
+                predicted_payloads.push((c, payload));
             } else {
                 table[c].iter_mut().for_each(|refs| refs.clear());
             }
         }
         let data = interlead::serialize(&table);
-        let saved: usize = payloads.iter().map(|p| p.len()).sum::<usize>()
-            - predicted_payloads.iter().map(|p| p.len()).sum::<usize>();
         if !interlead::is_identity(&table) && data.len() <= u16::MAX as usize && data.len() < saved
         {
             transform = TRANSFORM_INTERLEAD;
             transform_data = data;
-            payloads = predicted_payloads;
+            for (c, payload) in predicted_payloads {
+                payloads[c] = payload;
+            }
         }
     }
     for (meta, payload) in metas.iter_mut().zip(&payloads) {
@@ -487,11 +499,9 @@ fn decode_selected<C: ChannelCore>(
             }
             for (sb, values) in subbands.iter_mut().enumerate() {
                 let refs = &table[c][sb];
-                let sources: Vec<&[i16]> = refs
-                    .iter()
-                    .map(|&(r, _)| decoded[r as usize][sb].as_slice())
-                    .collect();
-                interlead::inverse(values, refs, &sources);
+                if !refs.is_empty() {
+                    interlead::inverse(values, refs, &sources(refs, &decoded, sb));
+                }
             }
         }
         if wanted[c] {

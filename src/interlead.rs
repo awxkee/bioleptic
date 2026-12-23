@@ -68,39 +68,58 @@ pub(crate) type RefTable = Vec<Vec<Vec<Ref>>>;
 #[derive(Debug, PartialEq)]
 pub(crate) struct BadTransformData;
 
-fn predicted(refs: &[Ref], sources: &[&[i16]], i: usize) -> i64 {
-    let acc: i64 = refs
-        .iter()
-        .zip(sources)
-        .map(|(&(_, w), src)| w as i64 * src[i] as i64)
-        .sum();
-    (acc + (1 << (WEIGHT_SHIFT - 1))) >> WEIGHT_SHIFT
+/// Only bits 10 through 25 of the rounded sum affect the i16 result,
+/// so wrapping the accumulator at 32 bits gives exactly the same prediction.
+fn apply<const INVERSE: bool>(values: &mut [i16], refs: &[Ref], sources: &[&[i16]]) {
+    let update = |v: &mut i16, sum: i32| {
+        let p = (sum.wrapping_add(1 << (WEIGHT_SHIFT - 1)) >> WEIGHT_SHIFT) as i16;
+        *v = if INVERSE {
+            v.wrapping_add(p)
+        } else {
+            v.wrapping_sub(p)
+        };
+    };
+    match *refs {
+        [] => {}
+        [(_, a)] => {
+            for (v, &x) in values.iter_mut().zip(sources[0]) {
+                update(v, a as i32 * x as i32);
+            }
+        }
+        [(_, a), (_, b)] => {
+            for ((v, &x), &y) in values.iter_mut().zip(sources[0]).zip(sources[1]) {
+                update(v, (a as i32 * x as i32).wrapping_add(b as i32 * y as i32));
+            }
+        }
+        [(_, a), (_, b), (_, c)] => {
+            for (((v, &x), &y), &z) in values
+                .iter_mut()
+                .zip(sources[0])
+                .zip(sources[1])
+                .zip(sources[2])
+            {
+                let sum = (a as i32 * x as i32).wrapping_add(b as i32 * y as i32);
+                update(v, sum.wrapping_add(c as i32 * z as i32));
+            }
+        }
+        _ => unreachable!("at most three references"),
+    }
 }
 
-/// Residual of `x` against `refs`, whose subbands are `sources` (same order).
-pub(crate) fn forward(x: &[i16], refs: &[Ref], sources: &[&[i16]]) -> Vec<i16> {
-    if refs.is_empty() {
-        return x.to_vec();
-    }
-    (0..x.len())
-        .map(|i| (x[i] as i64 - predicted(refs, sources, i)) as i16)
-        .collect()
+pub(crate) fn forward(x: &mut [i16], refs: &[Ref], sources: &[&[i16]]) {
+    apply::<false>(x, refs, sources);
 }
 
 /// Inverse of [`forward`], in place.
 pub(crate) fn inverse(r: &mut [i16], refs: &[Ref], sources: &[&[i16]]) {
-    if refs.is_empty() {
-        return;
-    }
-    for (i, v) in r.iter_mut().enumerate() {
-        *v = (*v as i64 + predicted(refs, sources, i)) as i16;
-    }
+    apply::<true>(r, refs, sources);
 }
 
+type Weights = [f64; MAX_REFS];
+
 /// Solves the `d x d` normal equations `a w = b` (small, regularized).
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
-    let d = b.len();
-    for (p, row) in a.iter_mut().enumerate() {
+fn solve(mut a: [Weights; MAX_REFS], mut b: Weights, d: usize) -> Weights {
+    for (p, row) in a[..d].iter_mut().enumerate() {
         row[p] += 1e-6 + 1e-9 * row[p];
     }
     for i in 0..d {
@@ -112,7 +131,7 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             b[j] -= f * b[i];
         }
     }
-    let mut w = vec![0.0; d];
+    let mut w = [0.0; MAX_REFS];
     for i in (0..d).rev() {
         let mut acc = b[i];
         for k in i + 1..d {
@@ -123,117 +142,140 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
     w
 }
 
-/// Encoder: greedy forward selection of references for subband `sb` of a
-/// channel whose candidate references are `cands` (earlier channels' same
-/// subband, indexed by channel). Each step adds the reference whose
-/// least-squares fit gives the smallest estimated coded size; it stops when
-/// no candidate pays for its side information.
-fn choose_subband(sb: usize, x: &[i16], cands: &[&[i16]]) -> Vec<Ref> {
-    let n = x.len();
-    let mut chosen: Vec<Ref> = Vec::new();
-    if n < MIN_LEN || cands.is_empty() {
-        return chosen;
+fn dot(x: &[i16], y: &[i16]) -> f64 {
+    // With |x*y| <= 2^30, all partial sums up to 2^23 samples are
+    // exactly representable by f64. Retain the original order above that.
+    if x.len() <= 1 << 23 {
+        x.iter()
+            .zip(y)
+            .map(|(&a, &b)| a as i64 * b as i64)
+            .sum::<i64>() as f64
+    } else {
+        x.iter().zip(y).map(|(&a, &b)| a as f64 * b as f64).sum()
     }
-    // Gram matrix of candidates and their correlations with x, computed once.
+}
+
+/// Greedy forward selection. The last active row of the Gram matrix holds
+/// the target's correlations with each candidate, followed by its energy.
+fn choose_subband(
+    sb: usize,
+    x: &[i16],
+    cands: &[&[i16]],
+    gram: &[Vec<f64>],
+    residual: &mut Vec<i16>,
+) -> Vec<Ref> {
     let m = cands.len();
-    let mut gram = vec![vec![0.0f64; m]; m];
-    let mut corr = vec![0.0f64; m];
-    for p in 0..m {
-        corr[p] = cands[p]
-            .iter()
-            .zip(x)
-            .map(|(&a, &b)| a as f64 * b as f64)
-            .sum();
-        for q in p..m {
-            let g: f64 = cands[p]
-                .iter()
-                .zip(cands[q])
-                .map(|(&a, &b)| a as f64 * b as f64)
-                .sum();
-            gram[p][q] = g;
-            gram[q][p] = g;
-        }
-    }
-
-    let energy: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
-    let fit = |set: &[usize]| -> (Vec<f64>, f64) {
-        let a: Vec<Vec<f64>> = set
-            .iter()
-            .map(|&p| set.iter().map(|&q| gram[p][q]).collect())
-            .collect();
-        let b: Vec<f64> = set.iter().map(|&p| corr[p]).collect();
-        let w = solve(a, b.clone());
-        // Least-squares residual energy: |x|^2 - b.w
-        let explained: f64 = b.iter().zip(&w).map(|(b, w)| b * w).sum();
-        (w, energy - explained)
-    };
-
+    let corr = &gram[m];
+    let energy = corr[m];
+    let mut chosen = Vec::new();
+    let mut set = [0; MAX_REFS];
     let mut best_cost = cmodel::estimate_subband_bits(sb, x);
-    for _ in 0..MAX_REFS.min(m) {
-        let mut ranked: Vec<(f64, Vec<usize>, Vec<f64>)> = (0..m)
-            .filter(|&r| !chosen.iter().any(|&(c, _)| c as usize == r))
-            .map(|r| {
-                let set: Vec<usize> = chosen.iter().map(|&(c, _)| c as usize).chain([r]).collect();
-                let (w, e) = fit(&set);
-                (if e.is_finite() { e } else { f64::INFINITY }, set, w)
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut round: Option<(f64, Vec<Ref>)> = None;
-        for (_, set, w) in ranked.into_iter().take(SHORTLIST) {
-            let refs: Vec<Ref> = set
-                .iter()
-                .zip(&w)
-                .map(|(&c, &wf)| {
-                    let q = if wf.is_finite() {
-                        (wf * (1 << WEIGHT_SHIFT) as f64)
-                            .round()
-                            .clamp(i16::MIN as f64, i16::MAX as f64) as i16
-                    } else {
-                        0
-                    };
-                    (c as u8, q)
-                })
-                .collect();
-            let sources: Vec<&[i16]> = refs.iter().map(|&(c, _)| cands[c as usize]).collect();
-            let residual = forward(x, &refs, &sources);
-            let cost =
-                cmodel::estimate_subband_bits(sb, &residual) + REF_SIDE_BITS * refs.len() as f64;
-            if round.as_ref().is_none_or(|(c, _)| cost < *c) {
-                round = Some((cost, refs));
+    for depth in 0..MAX_REFS.min(m) {
+        let d = depth + 1;
+        let side = REF_SIDE_BITS * d as f64;
+        // The estimator's minimum is n * log2(0.5), with no AR penalty.
+        if best_cost <= side - x.len() as f64 {
+            break;
+        }
+        let mut ranked = [(f64::INFINITY, usize::MAX, [0.; MAX_REFS]); SHORTLIST];
+        for r in 0..m {
+            if set[..depth].contains(&r) {
+                continue;
+            }
+            set[depth] = r;
+            let mut a = [[0.; MAX_REFS]; MAX_REFS];
+            let mut b = [0.; MAX_REFS];
+            for (i, &p) in set[..d].iter().enumerate() {
+                b[i] = corr[p];
+                for (j, &q) in set[..d].iter().enumerate() {
+                    a[i][j] = gram[p][q];
+                }
+            }
+            let w = solve(a, b, d);
+            let explained: f64 = b[..d].iter().zip(&w).map(|(b, w)| b * w).sum();
+            let e = energy - explained;
+            let mut trial = (if e.is_finite() { e } else { f64::INFINITY }, r, w);
+            // Match the stable sort's tie break by original candidate index.
+            for slot in &mut ranked {
+                if trial
+                    .0
+                    .total_cmp(&slot.0)
+                    .then(trial.1.cmp(&slot.1))
+                    .is_lt()
+                {
+                    std::mem::swap(slot, &mut trial);
+                }
             }
         }
-        match round {
-            Some((cost, refs)) if cost < best_cost => {
+        let mut round = None;
+        for (_, r, w) in ranked {
+            if r == usize::MAX {
+                break;
+            }
+            set[depth] = r;
+            let mut refs = [(0u8, 0i16); MAX_REFS];
+            let mut sources: [&[i16]; MAX_REFS] = [&[]; MAX_REFS];
+            for (i, &c) in set[..d].iter().enumerate() {
+                let q = if w[i].is_finite() {
+                    (w[i] * (1 << WEIGHT_SHIFT) as f64)
+                        .round()
+                        .clamp(i16::MIN as f64, i16::MAX as f64) as i16
+                } else {
+                    0
+                };
+                refs[i] = (c as u8, q);
+                sources[i] = cands[c];
+            }
+            residual.clear();
+            residual.extend_from_slice(x);
+            forward(residual, &refs[..d], &sources[..d]);
+            let cost = cmodel::estimate_subband_bits(sb, residual) + side;
+            if cost < best_cost {
                 best_cost = cost;
-                chosen = refs;
+                round = Some((r, refs));
             }
-            _ => break,
         }
+        let Some((r, refs)) = round else { break };
+        set[depth] = r;
+        chosen.clear();
+        chosen.extend_from_slice(&refs[..d]);
     }
     chosen
 }
 
 /// Encoder: reference table for all channels (`channels[c][sb]`, equal
-/// geometry). Channel 0 and channels beyond what a `u8` reference can name
-/// still get entries; their candidates are limited to channels `0..256`.
+/// geometry). Reuse earlier dot products as each channel becomes a candidate.
+/// Only 256 channels can be named, so all later targets share row 256.
 pub(crate) fn choose(channels: &[Vec<Vec<i16>>]) -> RefTable {
     let nsub = channels.first().map_or(0, |c| c.len());
-    channels
-        .iter()
-        .enumerate()
-        .map(|(c, subbands)| {
-            (0..nsub)
-                .map(|sb| {
-                    let cands: Vec<&[i16]> = channels[..c.min(256)]
-                        .iter()
-                        .map(|ch| ch[sb].as_slice())
-                        .collect();
-                    choose_subband(sb, &subbands[sb], &cands)
-                })
-                .collect()
-        })
-        .collect()
+    let mut table = vec![vec![Vec::new(); nsub]; channels.len()];
+    let rows = channels.len().min(257);
+    let mut gram = vec![vec![0.0; rows]; rows];
+    let mut residual = Vec::new();
+    for sb in 0..nsub {
+        if channels[0][sb].len() < MIN_LEN {
+            continue;
+        }
+        let cands: Vec<_> = channels
+            .iter()
+            .take(256)
+            .map(|ch| ch[sb].as_slice())
+            .collect();
+        for (c, channel) in channels.iter().enumerate() {
+            let x = &channel[sb];
+            let m = c.min(256);
+            for (p, &src) in cands[..m].iter().enumerate() {
+                let g = dot(src, x);
+                gram[m][p] = g;
+                gram[p][m] = g;
+            }
+            gram[m][m] = dot(x, x);
+            if m > 0 {
+                table[c][sb] = choose_subband(sb, x, &cands[..m], &gram, &mut residual);
+            }
+        }
+    }
+    table
 }
 
 /// True when no subband of any channel uses a reference.
@@ -326,12 +368,22 @@ mod tests {
             vec![(0u8, i16::MAX), (1, i16::MIN)],
             vec![(1, 1024)],
             vec![(0, -7), (1, 3), (0, 12000)],
+            vec![(0, i16::MIN); 3],
         ] {
             let sources: Vec<&[i16]> = refs
                 .iter()
                 .map(|&(r, _)| if r == 0 { a.as_slice() } else { b.as_slice() })
                 .collect();
-            let mut r = forward(&x, &refs, &sources);
+            let mut r = x.clone();
+            forward(&mut r, &refs, &sources);
+            for (i, &value) in r.iter().enumerate() {
+                let sum: i64 = refs
+                    .iter()
+                    .zip(&sources)
+                    .map(|(&(_, w), src)| w as i64 * src[i] as i64)
+                    .sum();
+                assert_eq!(value, (x[i] as i64 - ((sum + 512) >> 10)) as i16);
+            }
             inverse(&mut r, &refs, &sources);
             assert_eq!(r, x);
         }
@@ -353,17 +405,22 @@ mod tests {
         let noise: Vec<i16> = (0..400)
             .map(|_| (lcg(&mut seed) % 2001) as i16 - 1000)
             .collect();
-        let refs = choose_subband(1, &x, &[&a, &b]);
+        let table = choose(&[
+            vec![a[..MIN_LEN - 1].to_vec(), a.clone(), a],
+            vec![b[..MIN_LEN - 1].to_vec(), b.clone(), b],
+            vec![x[..MIN_LEN - 1].to_vec(), x, noise],
+        ]);
+        let refs = &table[2][1];
         let mut picked: Vec<u8> = refs.iter().map(|r| r.0).collect();
         picked.sort();
         assert_eq!(picked, [0, 1]);
-        for &(r, w) in &refs {
+        for &(r, w) in refs {
             let expected = if r == 0 { -1024 } else { 1024 };
             assert!((w as i32 - expected).abs() < 16, "weight {w} for ref {r}");
         }
-        assert!(choose_subband(1, &noise, &[&a, &b]).is_empty());
+        assert!(table[2][2].is_empty());
         // Too short to be worth predicting.
-        assert!(choose_subband(1, &x[..MIN_LEN - 1], &[&a[..MIN_LEN - 1]]).is_empty());
+        assert!(table[2][0].is_empty());
     }
 
     #[test]

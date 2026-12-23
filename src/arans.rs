@@ -29,10 +29,10 @@
 use std::fmt;
 use std::fmt::Display;
 
-const PROB_BITS: u32 = 12;
+pub(crate) const PROB_BITS: u32 = 12;
 const PROB_SCALE: u32 = 1 << PROB_BITS;
-const STATE_LO: u32 = 1 << 16;
-const P_INIT: u16 = 2048;
+pub(crate) const STATE_LO: u32 = 1 << 16;
+pub(crate) const P_INIT: u16 = 2048;
 const RATE: u32 = 4;
 
 const MAX_COEFF: usize = 1 << 28; // 268M coeffs
@@ -42,29 +42,46 @@ fn pick_ctx_bits(len: usize) -> u32 {
 }
 
 #[inline(always)]
-fn update(p: &mut u16, bit: u8) {
-    if bit == 0 {
-        *p += ((PROB_SCALE - *p as u32) >> RATE) as u16;
+pub(crate) fn update(p: &mut u16, bit: u8) {
+    // Each step removes at most 1/16 of the distance to an endpoint.
+    // Starting strictly between the endpoints therefore needs no clamp.
+    *p = if bit == 0 {
+        *p + ((PROB_SCALE as u16 - *p) >> RATE)
     } else {
-        *p -= (*p as u32 >> RATE) as u16;
-    }
-    if *p < 1 {
-        *p = 1;
-    }
-    if *p > (PROB_SCALE - 1) as u16 {
-        *p = (PROB_SCALE - 1) as u16;
-    }
+        *p - (*p >> RATE)
+    };
 }
 
+const SHIFT: u32 = u32::BITS + PROB_BITS;
+static RECIP: [u64; PROB_SCALE as usize] = {
+    let mut table = [0; PROB_SCALE as usize];
+    let mut f = 1;
+    while f < table.len() {
+        table[f] = (1u64 << SHIFT).div_ceil(f as u64);
+        f += 1;
+    }
+    table
+};
+
 #[inline(always)]
-fn enc_put(x: &mut u32, freq: u32, start: u32, rev: &mut Vec<u8>) {
-    let upper = ((STATE_LO >> PROB_BITS) << 16).wrapping_mul(freq);
-    while *x >= upper {
-        rev.push((*x >> 8) as u8);
-        rev.push(*x as u8);
+pub(crate) fn enc_put(x: &mut u32, record: u16, rev: &mut Vec<u8>) {
+    let p0 = record as u32 & (PROB_SCALE - 1);
+    let (freq, start) = if record >> PROB_BITS == 0 {
+        (p0, 0)
+    } else {
+        (PROB_SCALE - p0, p0)
+    };
+    // One 16-bit emission brings any u32 below even the smallest threshold.
+    let upper = ((STATE_LO >> PROB_BITS) << 16) * freq;
+    if *x >= upper {
+        rev.extend_from_slice(&(*x as u16).to_be_bytes());
         *x >>= 16;
     }
-    *x = (*x / freq) * PROB_SCALE + (*x % freq) + start;
+    // Rounding the reciprocal up adds < 2^-12 to x/freq, less than
+    // 1/freq, so the integer quotient is exact. After renormalization
+    // x/freq < 2^20, hence the unshifted product also fits in u64.
+    let q = ((*x as u64 * RECIP[freq as usize]) >> SHIFT) as u32;
+    *x += q * (PROB_SCALE - freq) + start;
 }
 
 fn encode_plane(data: &[u8], ctx_bits: u32) -> Vec<u8> {
@@ -73,31 +90,31 @@ fn encode_plane(data: &[u8], ctx_bits: u32) -> Vec<u8> {
     }
     let nctx = 1usize << ctx_bits;
     let shift = 8 - ctx_bits;
-    let mut model = vec![P_INIT; nctx * 256];
-    let mut recs: Vec<(u32, u32)> = Vec::with_capacity(data.len() * 8);
+    let mut model = vec![[P_INIT; 256]; nctx];
+    let mut recs = Vec::with_capacity(data.len());
     let mut prev = 0usize;
     for &byte in data {
-        let base = (prev >> shift) * 256;
-        let mut node = 1usize;
+        let tree = &mut model[prev >> shift];
+        // A leading 1 followed by the bits already coded identifies the
+        // current node. Each index can be read directly from the byte.
+        let path = 0x100 | byte as usize;
+        let mut records = [0u16; 8];
         for i in (0..8).rev() {
             let bit = (byte >> i) & 1;
-            let idx = base + node;
-            let p0 = model[idx] as u32;
-            let (f, s) = if bit == 0 {
-                (p0, 0)
-            } else {
-                (PROB_SCALE - p0, p0)
-            };
-            recs.push((f, s));
-            update(&mut model[idx], bit);
-            node = (node << 1) | bit as usize;
+            let idx = path >> (i + 1);
+            records[i] = tree[idx] | ((bit as u16) << PROB_BITS);
+            update(&mut tree[idx], bit);
         }
+        recs.push(records);
         prev = byte as usize;
     }
     let mut x = STATE_LO;
     let mut rev = Vec::with_capacity(data.len());
-    for &(f, s) in recs.iter().rev() {
-        enc_put(&mut x, f, s, &mut rev);
+    for records in recs.iter().rev() {
+        // Bits are already stored least significant first, in coding order.
+        for &record in records {
+            enc_put(&mut x, record, &mut rev);
+        }
     }
     rev.push((x >> 24) as u8);
     rev.push((x >> 16) as u8);
@@ -120,18 +137,17 @@ fn decode_plane(payload: &[u8], n: usize, ctx_bits: u32) -> Result<Vec<u8>, Aran
     let mask = PROB_SCALE - 1;
     let nctx = 1usize << ctx_bits;
     let shift = 8 - ctx_bits;
-    let mut model = vec![P_INIT; nctx * 256];
+    let mut model = vec![[P_INIT; 256]; nctx];
 
     let mut out = Vec::new();
     out.try_reserve(n).map_err(|_| AransError::BadLength)?;
 
     let mut prev = 0usize;
     for _ in 0..n {
-        let base = (prev >> shift) * 256;
+        let tree = &mut model[prev >> shift];
         let mut node = 1usize;
         for _ in 0..8 {
-            let idx = base + node;
-            let p0 = model[idx] as u32;
+            let p0 = tree[node] as u32;
             let slot = x & mask;
             let (bit, f, s) = if slot < p0 {
                 (0u8, p0, 0)
@@ -149,10 +165,10 @@ fn decode_plane(payload: &[u8], n: usize, ctx_bits: u32) -> Result<Vec<u8>, Aran
                 pp += 2;
                 x = (x << 16) | (lo | (hi << 8));
             }
-            update(&mut model[idx], bit);
+            update(&mut tree[node], bit);
             node = (node << 1) | bit as usize;
         }
-        out.push((node & 0xFF) as u8);
+        out.push(node as u8);
         prev = node & 0xFF;
     }
     Ok(out)
@@ -291,4 +307,45 @@ pub(crate) fn decode_stream(stream: &[u8]) -> Result<Vec<u8>, AransError> {
         out[total - 1] = stream[stream.len() - 1];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reciprocal_encoder_matches_division_at_flush_and_quotient_boundaries() {
+        for p0 in 1..PROB_SCALE {
+            for bit in 0..=1 {
+                let record = (p0 | (bit << PROB_BITS)) as u16;
+                let (freq, start) = if bit == 0 {
+                    (p0, 0)
+                } else {
+                    (PROB_SCALE - p0, p0)
+                };
+                let upper = ((STATE_LO >> PROB_BITS) << 16) * freq;
+                for state in [
+                    STATE_LO,
+                    upper - freq - 1,
+                    upper - freq,
+                    upper - 1,
+                    upper,
+                    upper + 1,
+                    u32::MAX,
+                ] {
+                    let mut actual = state;
+                    let mut bytes = Vec::new();
+                    enc_put(&mut actual, record, &mut bytes);
+                    let mut x = state;
+                    if x >= upper {
+                        assert_eq!(bytes, (x as u16).to_be_bytes());
+                        x >>= 16;
+                    } else {
+                        assert!(bytes.is_empty());
+                    }
+                    assert_eq!(actual, (x / freq) * PROB_SCALE + x % freq + start);
+                }
+            }
+        }
+    }
 }

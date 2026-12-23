@@ -295,18 +295,18 @@ fn plan(len: usize) -> Rc<Plan> {
 
 /// Base-4 digit reversal of `x` with `digits` digits.
 #[inline]
-fn reverse_digits4(mut x: usize, digits: u32) -> usize {
-    let mut r = 0;
-    for _ in 0..digits {
-        r = (r << 2) | (x & 3);
-        x >>= 2;
-    }
-    r
+fn reverse_digits4(x: usize, digits: u32) -> usize {
+    // Reverse the bits, then put each two-bit digit back in its own order.
+    // The caller handles zero digits separately.
+    const EVEN: usize = usize::MAX / 3;
+    let r = x.reverse_bits() >> (usize::BITS - 2 * digits);
+    ((r & EVEN) << 1) | ((r >> 1) & EVEN)
 }
 
 /// zaft's `bitreversed_transpose::<_, 4>`: views `input` as `height` rows of
 /// `width` (a power of 4) and writes column `x` to output block
 /// `reverse(x)`, so each block of `height` is one base transform's input.
+#[cfg(test)]
 fn digit_reverse(height: usize, input: &[Complex], output: &mut [Complex]) {
     let width = input.len() / height;
     if width <= 1 {
@@ -315,7 +315,10 @@ fn digit_reverse(height: usize, input: &[Complex], output: &mut [Complex]) {
     }
     let digits = width.trailing_zeros() / 2;
     for x in 0..width {
-        let rev = reverse_digits4(x, digits);
+        let mut rev = 0;
+        for i in 0..digits {
+            rev = (rev << 2) | ((x >> (2 * i)) & 3);
+        }
         for y in 0..height {
             output[y + rev * height] = input[x + y * width];
         }
@@ -370,6 +373,7 @@ fn passes<V: C64>(data: &mut [Complex], plan: &Plan) {
     }
 }
 
+#[cfg(test)]
 fn forward_with<V: C64>(input: &[Complex], output: &mut [Complex]) {
     assert!(input.len().is_power_of_two() && input.len() == output.len());
     let plan = plan(input.len());
@@ -377,21 +381,71 @@ fn forward_with<V: C64>(input: &[Complex], output: &mut [Complex]) {
     passes::<V>(output, &plan);
 }
 
-/// Forward DFT `output[k] = sum_j input[j] * exp(-2*pi*i*j*k/n)`, for a
-/// power-of-two length `n`.
-pub(crate) fn forward(input: &[Complex], output: &mut [Complex]) {
-    #[cfg(target_arch = "aarch64")]
-    forward_with::<neon::Neon>(input, output);
-    #[cfg(target_arch = "x86_64")]
-    forward_with::<sse2::Sse2>(input, output);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    forward_with::<simd128::Simd128>(input, output);
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    forward_with::<Scalar>(input, output);
+#[cfg(target_arch = "aarch64")]
+type Native = neon::Neon;
+#[cfg(target_arch = "x86_64")]
+type Native = sse2::Sse2;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+type Native = simd128::Simd128;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+type Native = Scalar;
+
+/// Ordinary complex transform for checking the fused real-input path.
+#[cfg(test)]
+fn forward(input: &[Complex], output: &mut [Complex]) {
+    forward_with::<Native>(input, output);
+}
+
+/// Each read returns real samples i and i + len/2. Reversing the radix-4
+/// digits puts these in adjacent slots for the radix-2 base, or slots 0
+/// and 2 of a butterfly for the radix-4 base.
+fn gather_real(plan: &Plan, out: &mut [Complex], read: impl Fn(usize) -> [f64; 2]) {
+    let digits = plan.len.trailing_zeros() / 2;
+    if digits == 0 {
+        for (slot, sample) in out.iter_mut().zip(read(0)) {
+            *slot = [sample, 0.0];
+        }
+    } else if plan.base_len == 2 {
+        for (k, block) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let i = reverse_digits4(k, digits);
+            let [a, b] = read(i);
+            *block = [[a, 0.0], [b, 0.0]];
+        }
+    } else {
+        let quarter = plan.len / 4;
+        for (k, block) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let i = reverse_digits4(4 * k, digits);
+            let [a, c] = read(i);
+            let [b, d] = read(i + quarter);
+            *block = [[a, 0.0], [b, 0.0], [c, 0.0], [d, 0.0]];
+        }
+    }
+}
+
+/// Raw autocorrelation for the encoder's large-lag search. Zero-pad to
+/// avoid circular wrap, then transform |FFT(x)|² with the same forward
+/// transform and 1/m normalization. Both gathers write every slot.
+pub(crate) fn autocorrelation(x: &[i32], max_lag: usize) -> Vec<f64> {
+    if x.is_empty() {
+        return vec![0.0; max_lag + 1];
+    }
+    let m = (2 * x.len()).next_power_of_two();
+    let plan = plan(m);
+    let mut work = vec![[0.; 2]; 2 * m];
+    let (spectrum, result) = work.split_at_mut(m);
+    gather_real(&plan, spectrum, |i| {
+        [x.get(i).copied().unwrap_or(0) as f64, 0.0]
+    });
+    passes::<Native>(spectrum, &plan);
+    let (lo, hi) = spectrum.split_at(m / 2);
+    let power = |[re, im]: Complex| re * re + im * im;
+    gather_real(&plan, result, |i| [power(lo[i]), power(hi[i])]);
+    passes::<Native>(result, &plan);
+    result[..=max_lag].iter().map(|v| v[0] / m as f64).collect()
 }
 
 #[cfg(test)]
@@ -441,6 +495,40 @@ mod tests {
             for (k, (a, b)) in y.iter().zip(&r).enumerate() {
                 let err = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
                 assert!(err <= 1e-11 * scale, "n={n} k={k}: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn autocorrelation_matches_two_complex_transforms_bit_for_bit() {
+        // Exercise both radix bases with partial and exact half fills.
+        let mut seed = 71u32;
+        for n in [
+            8192, 0, 1, 2, 3, 443, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 6000,
+        ] {
+            let x: Vec<i32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 16) as i16 as i32
+                })
+                .collect();
+            let m = (2 * x.len()).next_power_of_two();
+            let mut a = vec![[0.0; 2]; m];
+            for (slot, &v) in a.iter_mut().zip(&x) {
+                slot[0] = v as f64;
+            }
+            let mut b = vec![[0.0; 2]; m];
+            forward(&a, &mut b);
+            for (slot, &[re, im]) in a.iter_mut().zip(&b) {
+                *slot = [re * re + im * im, 0.0];
+            }
+            forward(&a, &mut b);
+            let max_lag = (n / 3).min(2048);
+            let actual = autocorrelation(&x, max_lag);
+            assert_eq!(actual.len(), max_lag + 1);
+            for (lag, &value) in actual.iter().enumerate() {
+                let expected = b[lag][0] / m as f64;
+                assert_eq!(value.to_bits(), expected.to_bits(), "n={n} lag={lag}");
             }
         }
     }

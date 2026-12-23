@@ -1,6 +1,6 @@
 [package]
 name = "bioleptic-js"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Biosignals compression"
 readme = "../README.md"

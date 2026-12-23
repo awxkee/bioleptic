@@ -2,6 +2,9 @@
 
 // Fuzz the real coder rather than a copy that can drift out of date.
 #[allow(dead_code)]
+#[path = "../../src/arans.rs"]
+mod arans;
+#[allow(dead_code)]
 #[path = "../../src/cmodel.rs"]
 mod cmodel_enc;
 // cmodel's encoder uses the crate's FFT for its long-term predictor search.
@@ -40,9 +43,7 @@ fuzz_target!(|data: &[u8]| {
         let lengths: Vec<usize> = subbands.iter().map(|s| s.len()).collect();
         let encoded = cmodel_enc::encode_coeffs(&subbands);
 
-        match cmodel_enc::decode_coeffs(&encoded, &lengths) {
-            Ok(decoded) => assert_eq!(subbands, decoded),
-            Err(_) => {}
-        }
+        let decoded = cmodel_enc::decode_coeffs(&encoded, &lengths).unwrap();
+        assert_eq!(subbands, decoded);
     }
 });

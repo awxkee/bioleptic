@@ -78,7 +78,9 @@ pub(crate) fn check_scale(scale: u8) -> Result<(), BiolepticError> {
     Ok(())
 }
 
-fn dwt_worker(compression_method: CompressionMethod) -> Arc<dyn DwtExecutor<f32> + Send + Sync> {
+pub(crate) fn dwt_worker(
+    compression_method: CompressionMethod,
+) -> Arc<dyn DwtExecutor<f32> + Send + Sync> {
     match compression_method {
         CompressionMethod::Cdf53 => Osclet::make_cdf53_f32(),
         CompressionMethod::Cdf97 => Osclet::make_cdf97_f32(),

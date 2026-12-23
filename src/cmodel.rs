@@ -28,7 +28,7 @@
  */
 
 //! Coefficient-aware entropy coder for quantized DWT subbands, built on an
-//! adaptive binary rANS (same constants and `update` rule as `arans.rs`).
+//! adaptive binary rANS shared with `arans.rs`.
 //!
 //! Two payload layouts are understood by the decoder; the encoder always
 //! writes the newest one.
@@ -66,14 +66,14 @@
 //! Subband lengths are never stored: the decoder derives them from the DWT
 //! geometry, as the decompressor already does.
 
-const PROB_BITS: u32 = 12;
-const PROB_SCALE: u32 = 1 << PROB_BITS;
-const STATE_LO: u32 = 1 << 16;
-const P_INIT: u16 = 2048;
-const RATE: u32 = 4;
+use crate::arans::{P_INIT, PROB_BITS, STATE_LO, enc_put, update};
 
 const VERSIONED_PAYLOAD_FLAG: u8 = 0x80;
 const CURRENT_PAYLOAD_VERSION: u8 = 1;
+/// More coefficients than one payload byte can ever code. Each takes at least
+/// one modelled bit of probability <= 4081/4096, so a 16-bit refill lasts for
+/// fewer than 3300 of them.
+const MAX_COEFFS_PER_BYTE: usize = 2048;
 
 #[derive(Debug)]
 pub(crate) enum CModelError {
@@ -96,35 +96,33 @@ impl std::fmt::Display for CModelError {
 }
 impl std::error::Error for CModelError {}
 
-#[inline(always)]
-fn update(p: &mut u16, bit: u8) {
-    if bit == 0 {
-        *p += ((PROB_SCALE - *p as u32) >> RATE) as u16;
-    } else {
-        *p -= (*p as u32 >> RATE) as u16;
-    }
-    if *p < 1 {
-        *p = 1;
-    }
-    if *p > (PROB_SCALE - 1) as u16 {
-        *p = (PROB_SCALE - 1) as u16;
-    }
-}
+// A bypass decision has frequency 2^11. It inserts a bit above the
+// low 11 state bits. At most one 16-bit flush can occur in a 12-bit run.
+const BYPASS_SHIFT: u32 = PROB_BITS - 1;
+const BYPASS_MASK: u32 = (1 << BYPASS_SHIFT) - 1;
 
 #[inline(always)]
-fn enc_put(x: &mut u32, freq: u32, start: u32, rev: &mut Vec<u8>) {
-    let upper = ((STATE_LO >> PROB_BITS) << 16).wrapping_mul(freq);
-    while *x >= upper {
-        rev.push((*x >> 8) as u8);
-        rev.push(*x as u8);
-        *x >>= 16;
+fn put_bypass_run(x: &mut u32, record: u16, rev: &mut Vec<u8>) {
+    let mut len = (record as u32 >> PROB_BITS) - 1;
+    let bits = record as u32 & ((1 << PROB_BITS) - 1);
+    let free = x.leading_zeros();
+    if len > free {
+        // Stop exactly where the scalar coder would flush before its next bit.
+        len -= free;
+        let full =
+            (*x & BYPASS_MASK) | ((*x & !BYPASS_MASK) << free) | ((bits >> len) << BYPASS_SHIFT);
+        rev.extend_from_slice(&(full as u16).to_be_bytes());
+        *x = full >> 16;
     }
-    *x = (*x / freq) * PROB_SCALE + (*x % freq) + start;
+    *x = (*x & BYPASS_MASK)
+        | ((*x & !BYPASS_MASK) << len)
+        | ((bits & ((1 << len) - 1)) << BYPASS_SHIFT);
 }
 
 struct BinEnc {
     model: Vec<u16>,
-    // p0 in the low 12 bits, the coded bit in bit 12.
+    // Upper nibble 0 or 1 denotes a modelled bit over its 12-bit p0.
+    // Larger tags encode a bypass run of length tag - 1 in the low bits.
     recs: Vec<u16>,
 }
 impl BinEnc {
@@ -148,13 +146,11 @@ impl BinEnc {
         let mut x = STATE_LO;
         let mut rev = Vec::with_capacity(self.recs.len() / 4 + 4);
         for &record in self.recs.iter().rev() {
-            let p0 = record as u32 & (PROB_SCALE - 1);
-            let (f, s) = if record >> PROB_BITS == 0 {
-                (p0, 0)
+            if record >> PROB_BITS < 2 {
+                enc_put(&mut x, record, &mut rev);
             } else {
-                (PROB_SCALE - p0, p0)
-            };
-            enc_put(&mut x, f, s, &mut rev);
+                put_bypass_run(&mut x, record, &mut rev);
+            }
         }
         rev.push((x >> 24) as u8);
         rev.push((x >> 16) as u8);
@@ -162,6 +158,20 @@ impl BinEnc {
         rev.push(x as u8);
         rev.reverse();
         rev
+    }
+}
+
+#[inline(always)]
+fn dec_get(x: &mut u32, p0: u32) -> u8 {
+    let slot = *x & ((1 << PROB_BITS) - 1);
+    let base = p0 * (*x >> PROB_BITS);
+    // Start the multiply independently of the slot comparison.
+    if slot < p0 {
+        *x = base + slot;
+        0
+    } else {
+        *x -= base + p0;
+        1
     }
 }
 
@@ -186,13 +196,12 @@ impl<'a> BinDec<'a> {
     }
     #[inline(always)]
     fn decode_with(&mut self, p0: u32) -> Result<u8, CModelError> {
-        let slot = self.x & (PROB_SCALE - 1);
-        let (bit, f, s) = if slot < p0 {
-            (0u8, p0, 0)
-        } else {
-            (1u8, PROB_SCALE - p0, p0)
-        };
-        self.x = f * (self.x >> PROB_BITS) + slot - s;
+        let bit = dec_get(&mut self.x, p0);
+        self.renorm()?;
+        Ok(bit)
+    }
+    #[inline(always)]
+    fn renorm(&mut self) -> Result<(), CModelError> {
         while self.x < STATE_LO {
             if self.pp + 2 > self.payload.len() {
                 return Err(CModelError::Truncated);
@@ -202,7 +211,7 @@ impl<'a> BinDec<'a> {
             self.pp += 2;
             self.x = (self.x << 16) | (lo | (hi << 8));
         }
-        Ok(bit)
+        Ok(())
     }
     #[inline(always)]
     fn bit(&mut self, ctx: usize) -> Result<u8, CModelError> {
@@ -285,6 +294,25 @@ const W_MEAN: u64 = 3;
 const MEAN_INIT_COUNT: u32 = 16;
 const MEAN_MAX_COUNT: u32 = 512;
 
+// The running sum is bounded by count * MAX_RESIDUAL (at most 2^29),
+// and the scaled weighted numerator by 16 * 10 * MAX_RESIDUAL (< 2^28).
+// With denominators <= 512 the rounded reciprocal adds less than 1/d
+// before truncation. The largest quotient is 2^24, so u64 suffices.
+#[inline(always)]
+fn estimate_div(n: u64, d: u64) -> u64 {
+    const SHIFT: u32 = 38;
+    static RECIP: [u64; MEAN_MAX_COUNT as usize] = {
+        let mut table = [0; MEAN_MAX_COUNT as usize];
+        let mut d = 1;
+        while d < table.len() {
+            table[d] = (1u64 << SHIFT).div_ceil(d as u64);
+            d += 1;
+        }
+        table
+    };
+    (n * RECIP[d as usize]) >> SHIFT
+}
+
 #[inline(always)]
 fn bit_len(x: u64) -> u32 {
     64 - x.leading_zeros()
@@ -296,6 +324,7 @@ fn bit_len(x: u64) -> u32 {
 trait BitIo {
     fn bit(&mut self, ctx: usize, bit: u8) -> Result<u8, CModelError>;
     fn bypass(&mut self, bit: u8) -> Result<u8, CModelError>;
+    fn bypass_bits(&mut self, value: u32, n: u32) -> Result<u32, CModelError>;
 }
 
 impl BitIo for BinEnc {
@@ -309,6 +338,18 @@ impl BitIo for BinEnc {
         BinEnc::bypass(self, bit);
         Ok(bit)
     }
+    #[inline(always)]
+    fn bypass_bits(&mut self, value: u32, n: u32) -> Result<u32, CModelError> {
+        let mut left = n;
+        while left != 0 {
+            let width = left.min(PROB_BITS);
+            left -= width;
+            // The rANS encoder consumes decisions in reverse order.
+            let bits = (value >> left).reverse_bits() >> (32 - width);
+            self.recs.push((((width + 1) << PROB_BITS) | bits) as u16);
+        }
+        Ok(value & ((1 << n) - 1))
+    }
 }
 
 impl BitIo for BinDec<'_> {
@@ -319,6 +360,22 @@ impl BitIo for BinDec<'_> {
     #[inline(always)]
     fn bypass(&mut self, _bit: u8) -> Result<u8, CModelError> {
         self.decode_with(P_INIT as u32)
+    }
+    #[inline(always)]
+    fn bypass_bits(&mut self, _value: u32, mut n: u32) -> Result<u32, CModelError> {
+        let mut value = 0;
+        while n != 0 {
+            // Consume up to and including the bit that triggers a refill.
+            // Even a malformed, initially unnormalized state consumes one.
+            let available = 16u32.saturating_sub(self.x.leading_zeros()).max(1);
+            let width = n.min(available);
+            let bits = (self.x >> BYPASS_SHIFT).reverse_bits() >> (32 - width);
+            value = (value << width) | bits;
+            self.x = (self.x & BYPASS_MASK) | ((self.x >> width) & !BYPASS_MASK);
+            self.renorm()?;
+            n -= width;
+        }
+        Ok(value)
     }
 }
 
@@ -410,12 +467,8 @@ fn coding_order(nsub: usize) -> impl Iterator<Item = usize> {
 }
 
 /// Seed `k0`: bit length of the mean residual magnitude.
-fn seed_k0(residuals: &[i32]) -> u8 {
-    if residuals.is_empty() {
-        return 0;
-    }
-    let sum: u64 = residuals.iter().map(|v| v.unsigned_abs() as u64).sum();
-    bit_len(sum / residuals.len() as u64) as u8
+fn seed_k0(sum: u64, len: usize) -> u8 {
+    bit_len(sum / len.max(1) as u64) as u8
 }
 
 /// Exp-Golomb (order 0) of `e`, bypass coded.
@@ -428,12 +481,8 @@ fn code_exp_golomb<I: BitIo>(io: &mut I, e: u32) -> Result<u32, CModelError> {
             return Err(CModelError::Corrupt);
         }
     }
-    let mut value = 1u64;
-    for i in (0..prefix).rev() {
-        let bit = io.bypass((((e as u64 + 1) >> i) & 1) as u8)?;
-        value = (value << 1) | bit as u64;
-    }
-    Ok((value - 1) as u32)
+    let suffix = io.bypass_bits(e.wrapping_add(1), prefix)?;
+    Ok(((1 << prefix) | suffix) - 1)
 }
 
 /// Codes one subband's values (coefficients, or long-term residuals). On the
@@ -461,7 +510,7 @@ fn code_subband<I: BitIo>(
         let parent_v = parent.and_then(|p| p.get(i / 2)).copied().unwrap_or(0);
 
         // Local magnitude estimate (scaled by 16) and Golomb parameter.
-        let mut num = W_MEAN * (sum / count as u64);
+        let mut num = W_MEAN * estimate_div(sum, count as u64);
         let mut den = W_MEAN;
         if i > 0 {
             num += W_PREV * prev_mag;
@@ -471,7 +520,7 @@ fn code_subband<I: BitIo>(
             num += W_PARENT * (parent_v.unsigned_abs() as u64 >> 1);
             den += W_PARENT;
         }
-        let est16 = (num << 4) / den;
+        let est16 = estimate_div(num << 4, den);
         let est_len = bit_len(est16);
         let k = est_len.saturating_sub(5);
         let kc = (k as usize).min(NK - 1);
@@ -503,17 +552,13 @@ fn code_subband<I: BitIo>(
         }
 
         // Remainder: top bit context coded, the rest bypass.
-        let mut rem = 0u64;
-        for b in (0..k).rev() {
-            let bit_in = ((mag >> b) & 1) as u8;
-            let bit = if b + 1 == k {
-                let ctx = base + UNARY_CTX + SIGN_CTX + kc * 2 + (q > 0) as usize;
-                io.bit(ctx, bit_in)?
-            } else {
-                io.bypass(bit_in)?
-            };
-            rem = (rem << 1) | bit as u64;
-        }
+        let rem = if k > 0 {
+            let ctx = base + UNARY_CTX + SIGN_CTX + kc * 2 + (q > 0) as usize;
+            let top = io.bit(ctx, ((mag >> (k - 1)) & 1) as u8)?;
+            ((top as u64) << (k - 1)) | io.bypass_bits(mag as u32, k - 1)? as u64
+        } else {
+            0
+        };
         let mag = ((q as u64) << k) | rem;
         if mag > MAX_RESIDUAL {
             return Err(CModelError::Corrupt);
@@ -546,6 +591,19 @@ fn code_subband<I: BitIo>(
     Ok(())
 }
 
+/// Samples here are i16 coefficients or long-term residuals, so the
+/// absolute product is at most 2^34. Up through 2^19 terms every partial
+/// sum is an exact f64 integer. For longer sums keep the original order.
+#[inline]
+fn dot(x: &[i32], y: &[i32]) -> f64 {
+    let pairs = x.iter().zip(y);
+    if x.len().min(y.len()) <= 1 << 19 {
+        pairs.map(|(&a, &b)| a as i64 * b as i64).sum::<i64>() as f64
+    } else {
+        pairs.fold(0.0, |sum, (&a, &b)| sum + a as f64 * b as f64)
+    }
+}
+
 /// Levinson–Durbin fits of every order 1..=AR_MAX_ORDER, coefficients
 /// quantised to Q7 and clamped to i8. Entry `p - 1` holds the order-`p` model.
 fn fit_ar_all(x: &[i32]) -> [[i32; AR_MAX_ORDER]; AR_MAX_ORDER] {
@@ -556,7 +614,7 @@ fn fit_ar_all(x: &[i32]) -> [[i32; AR_MAX_ORDER]; AR_MAX_ORDER] {
     }
     let mut r = [0.0f64; AR_MAX_ORDER + 1];
     for (lag, slot) in r.iter_mut().enumerate() {
-        *slot = (lag..n).map(|i| x[i] as f64 * x[i - lag] as f64).sum();
+        *slot = dot(&x[lag..], x);
     }
     if r[0] <= 0.0 {
         return out;
@@ -587,47 +645,73 @@ fn fit_ar_all(x: &[i32]) -> [[i32; AR_MAX_ORDER]; AR_MAX_ORDER] {
 }
 
 /// Laplacian-style size estimate in bits: `n * log2(mean |v| + 0.5)`.
-fn estimate_bits(values: &[i32]) -> f64 {
-    let n = values.len() as f64;
-    if values.is_empty() {
+fn estimate_bits(len: usize, sum: u64) -> f64 {
+    if len == 0 {
         return 0.0;
     }
-    let sum: u64 = values.iter().map(|v| v.unsigned_abs() as u64).sum();
+    let n = len as f64;
     n * (sum as f64 / n + 0.5).log2()
 }
 
-/// Encoder-side predictor choice: estimate each order's cost as
-/// `n * log2(mean |residual|) + AR_ORDER_PENALTY * order` and keep the
-/// cheapest. Returns the predictor and its estimated cost in bits.
-fn choose_ar(x: &[i32]) -> (Predictor, f64) {
-    let cost = |p: Predictor| estimate_bits(&residuals(x, p)) + AR_ORDER_PENALTY * p.order() as f64;
-    let mut best = Predictor::None;
-    let mut best_cost = cost(best);
-    for (i, coef) in fit_ar_all(x).into_iter().enumerate() {
-        let candidate = Predictor::Ar { coef, order: i + 1 };
-        let c = cost(candidate);
-        if c < best_cost {
-            best = candidate;
-            best_cost = c;
-        }
-    }
-    (best, best_cost)
+fn magnitude_sum(x: &[i32]) -> u64 {
+    x.iter().map(|v| v.unsigned_abs() as u64).sum()
 }
 
-fn residuals(x: &[i32], predictor: Predictor) -> Vec<i32> {
-    (0..x.len())
-        .map(|i| x[i] - predictor.predict(x, i))
-        .collect()
+fn dpcm_sum<T: Copy + Into<i32>>(x: &[T]) -> u64 {
+    let first = x.first().map_or(0, |&v| v.into().unsigned_abs() as u64);
+    first
+        + x.windows(2)
+            .map(|pair| (pair[1].into() - pair[0].into()).unsigned_abs() as u64)
+            .sum::<u64>()
+}
+
+/// Accumulate directly, peeling the zero-padded prefix so every full
+/// window contains exactly the previous P samples and the target.
+fn ar_sum<const P: usize>(x: &[i32], coef: [i32; AR_MAX_ORDER]) -> u64 {
+    let predictor = Predictor::Ar { coef, order: P };
+    let prefix: u64 = (0..P.min(x.len()))
+        .map(|i| (x[i] - predictor.predict(x, i)).unsigned_abs() as u64)
+        .sum();
+    prefix
+        + x.windows(P + 1)
+            .map(|w| {
+                let acc: i32 = (0..P).map(|k| coef[k] * w[P - k - 1]).sum();
+                let predicted = (acc + (1 << (AR_SHIFT - 1))) >> AR_SHIFT;
+                (w[P] - predicted).unsigned_abs() as u64
+            })
+            .sum::<u64>()
+}
+
+/// Keep the winning magnitude sum for the Golomb seed as well as the
+/// estimated cost used to compare long-term candidates.
+fn choose_ar(x: &[i32]) -> (Predictor, f64, u64) {
+    let sum = magnitude_sum(x);
+    let mut best = (Predictor::None, estimate_bits(x.len(), sum), sum);
+    if sum == 0 {
+        return best;
+    }
+    let [a, b, c, d] = fit_ar_all(x);
+    let mut score = |coef, order: usize, sum| {
+        let cost = estimate_bits(x.len(), sum) + AR_ORDER_PENALTY * order as f64;
+        if cost < best.1 {
+            best = (Predictor::Ar { coef, order }, cost, sum);
+        }
+    };
+    score(a, 1, ar_sum::<1>(x, a));
+    score(b, 2, ar_sum::<2>(x, b));
+    score(c, 3, ar_sum::<3>(x, c));
+    score(d, 4, ar_sum::<4>(x, d));
+    best
 }
 
 /// Estimated coded size in bits of subband `sb` (storage order) under this
 /// coder's own short-term prediction: DPCM for the approximation, the AR
 /// choice for detail subbands. Encoder-side only (inter-channel decisions).
 pub(crate) fn estimate_subband_bits(sb: usize, x: &[i16]) -> f64 {
-    let x: Vec<i32> = x.iter().map(|&v| v as i32).collect();
     if sb == 0 {
-        estimate_bits(&residuals(&x, Predictor::Dpcm))
+        estimate_bits(x.len(), dpcm_sum(x))
     } else {
+        let x: Vec<i32> = x.iter().map(|&v| v as i32).collect();
         cost_after_ar(sb, &x)
     }
 }
@@ -637,7 +721,7 @@ fn cost_after_ar(sb: usize, x: &[i32]) -> f64 {
     if has_ar(sb, x.len()) {
         choose_ar(x).1
     } else {
-        estimate_bits(x)
+        estimate_bits(x.len(), magnitude_sum(x))
     }
 }
 
@@ -645,31 +729,14 @@ fn cost_after_ar(sb: usize, x: &[i32]) -> f64 {
 fn autocorrelation(x: &[i32], max_lag: usize) -> Vec<f64> {
     let n = x.len();
     if n * (max_lag + 1) <= 1 << 16 {
-        return (0..=max_lag)
-            .map(|l| (l..n).map(|i| x[i] as f64 * x[i - l] as f64).sum())
-            .collect();
+        return (0..=max_lag).map(|l| dot(&x[l.min(n)..], x)).collect();
     }
-    // Zero-padded to avoid circular wrap: |FFT(x)|^2 is the circular
-    // autocorrelation's spectrum, and being real and even its forward
-    // transform equals the inverse one up to the 1/m scale.
-    let m = (2 * n).next_power_of_two();
-    let mut a = vec![[0.0f64; 2]; m];
-    for (d, &v) in a.iter_mut().zip(x) {
-        d[0] = v as f64;
-    }
-    let mut b = vec![[0.0f64; 2]; m];
-    crate::fft::forward(&a, &mut b);
-    for (d, s) in a.iter_mut().zip(&b) {
-        *d = [s[0] * s[0] + s[1] * s[1], 0.0];
-    }
-    crate::fft::forward(&a, &mut b);
-    b[..=max_lag].iter().map(|v| v[0] / m as f64).collect()
+    crate::fft::autocorrelation(x, max_lag)
 }
 
-/// Encoder-side long-term predictor search: lag at the peak of the normalised
-/// autocorrelation, 3 least-squares taps around it, kept only if the
-/// estimated saving beats its side information.
-fn choose_ltp(sb: usize, x: &[i32]) -> Option<Ltp> {
+/// Fit the long-term candidate. The caller compares AR costs with and
+/// without this predictor and keeps the winning model and samples.
+fn fit_ltp(sb: usize, x: &[i32]) -> Option<Ltp> {
     let n = x.len();
     if !can_have_ltp(sb, n) {
         return None;
@@ -703,16 +770,16 @@ fn choose_ltp(sb: usize, x: &[i32]) -> Option<Ltp> {
 
     // 3-tap least squares at lags lag-1, lag, lag+1.
     let delays = [lag - 1, lag, lag + 1];
-    let at = |i: usize, d: usize| if i >= d { x[i - d] as f64 } else { 0.0 };
     let mut a = [[0.0f64; 3]; 3];
     let mut b = [0.0f64; 3];
-    for (i, &xi) in x.iter().enumerate() {
-        let feats = delays.map(|d| at(i, d));
-        for p in 0..3 {
-            b[p] += feats[p] * xi as f64;
-            for q in 0..3 {
-                a[p][q] += feats[p] * feats[q];
-            }
+    for (p, &dp) in delays.iter().enumerate() {
+        b[p] = dot(&x[dp..], x);
+        // Skip the zero-padded prefix of the later delay. Both orders
+        // of each pair have identical products and summation order.
+        for (q, &dq) in delays.iter().enumerate().skip(p) {
+            let value = dot(&x[dq - dp..], &x[..n - dq]);
+            a[p][q] = value;
+            a[q][p] = value;
         }
     }
     for (p, row) in a.iter_mut().enumerate() {
@@ -743,12 +810,51 @@ fn choose_ltp(sb: usize, x: &[i32]) -> Option<Ltp> {
         }
     };
     // Taps are stored for lags (lag-1, lag, lag+1).
-    let ltp = Ltp {
+    Some(Ltp {
         lag,
         taps: [q(w[0]), q(w[1]), q(w[2])],
+    })
+}
+
+struct Prediction {
+    values: Vec<i32>,
+    ltp: Option<Ltp>,
+    predictor: Predictor,
+    sum: u64,
+}
+
+/// The AR search used to decide on LTP already computes everything
+/// needed for coding, including the winning residual magnitude sum.
+fn choose_prediction(sb: usize, x: Vec<i32>) -> Prediction {
+    let (predictor, cost, sum) = if sb == 0 {
+        (Predictor::Dpcm, 0.0, dpcm_sum(&x))
+    } else if has_ar(sb, x.len()) {
+        choose_ar(&x)
+    } else {
+        (Predictor::None, 0.0, magnitude_sum(&x))
     };
-    let with = cost_after_ar(sb, &ltp.residuals(x)) + LTP_SIDE_BITS + LTP_MARGIN_BITS;
-    (with < cost_after_ar(sb, x)).then_some(ltp)
+    // Zero magnitude already attains the minimum possible rate.
+    if sum != 0
+        && let Some(ltp) = fit_ltp(sb, &x)
+    {
+        // LTP_MIN_LEN >= AR_MIN_LEN, so both sides use AR model selection.
+        let values = ltp.residuals(&x);
+        let (predictor, with, sum) = choose_ar(&values);
+        if with + LTP_SIDE_BITS + LTP_MARGIN_BITS < cost {
+            return Prediction {
+                values,
+                ltp: Some(ltp),
+                predictor,
+                sum,
+            };
+        }
+    }
+    Prediction {
+        values: x,
+        ltp: None,
+        predictor,
+        sum,
+    }
 }
 
 /// Encode subbands (each a slice of quantized i16 coefficients), given in
@@ -760,31 +866,17 @@ pub(crate) fn encode_coeffs(subbands: &[&[i16]]) -> Vec<u8> {
         "cmodel supports at most 255 subbands"
     );
 
-    // Stage 1: optional long-term prediction; `stage[sb]` is what gets coded.
-    let mut ltps: Vec<Option<Ltp>> = Vec::with_capacity(nsub);
-    let mut stage: Vec<Vec<i32>> = Vec::with_capacity(nsub);
-    for (sb, coeffs) in subbands.iter().enumerate() {
-        let x: Vec<i32> = coeffs.iter().map(|&v| v as i32).collect();
-        let ltp = choose_ltp(sb, &x);
-        stage.push(match ltp {
-            Some(l) => l.residuals(&x),
-            None => x,
-        });
-        ltps.push(ltp);
-    }
-    // Stage 2: AR / DPCM predictor and Golomb seed.
+    let mut ltps = Vec::with_capacity(nsub);
+    let mut stage = Vec::with_capacity(nsub);
     let mut predictors = Vec::with_capacity(nsub);
     let mut k0s = Vec::with_capacity(nsub);
-    for (sb, values) in stage.iter().enumerate() {
-        let predictor = if sb == 0 {
-            Predictor::Dpcm
-        } else if has_ar(sb, values.len()) {
-            choose_ar(values).0
-        } else {
-            Predictor::None
-        };
-        k0s.push(seed_k0(&residuals(values, predictor)));
-        predictors.push(predictor);
+    for (sb, coeffs) in subbands.iter().enumerate() {
+        let x = coeffs.iter().map(|&v| v as i32).collect();
+        let selected = choose_prediction(sb, x);
+        k0s.push(seed_k0(selected.sum, coeffs.len()));
+        predictors.push(selected.predictor);
+        ltps.push(selected.ltp);
+        stage.push(selected.values);
     }
 
     let mut out = Vec::new();
@@ -834,6 +926,10 @@ pub(crate) fn decode_coeffs(
     let Some(&first) = payload.first() else {
         return Err(CModelError::Truncated);
     };
+    // The lengths come from an untrusted header: check before allocating.
+    if lengths.iter().sum::<usize>() > payload.len().saturating_mul(MAX_COEFFS_PER_BYTE) {
+        return Err(CModelError::Truncated);
+    }
     if first & VERSIONED_PAYLOAD_FLAG == 0 {
         return decode_legacy(payload, lengths);
     }
@@ -1039,6 +1135,57 @@ pub(crate) fn encode_legacy(subbands: &[&[i16]]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bypass_runs_match_individual_bits_across_refills() {
+        let mut seed = 173;
+        let mut bulk = BinEnc::new(1);
+        let mut scalar = BinEnc::new(1);
+        let mut expected = Vec::new();
+        for n in (0..=MAX_EG_PREFIX).cycle().take(2000) {
+            let value = lcg(&mut seed) & ((1 << n) - 1);
+            expected.push((value, n));
+            bulk.bypass_bits(value, n).unwrap();
+            for bit in (0..n).rev() {
+                scalar.bypass(((value >> bit) & 1) as u8);
+            }
+        }
+        let bytes = scalar.finish();
+        assert_eq!(bulk.finish(), bytes);
+        let mut dec = BinDec::new(1, &bytes).unwrap();
+        for (value, n) in expected {
+            assert_eq!(dec.bypass_bits(0, n).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn length_cap_rejects_forged_lengths_but_not_the_densest_streams() {
+        let zeros = vec![0i16; 1 << 21];
+        let subbands: [&[i16]; 2] = [&zeros, &zeros];
+        for encoded in [encode_coeffs(&subbands), encode_legacy(&subbands)] {
+            assert!(decode_coeffs(&encoded, &[1 << 21; 2]).unwrap() == subbands);
+            assert!(matches!(
+                decode_coeffs(&encoded, &[1 << 30, 1 << 29]),
+                Err(CModelError::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn estimate_div_matches_integer_division() {
+        for d in 1..MEAN_MAX_COUNT as u64 {
+            let max = if d < MEAN_INIT_COUNT as u64 {
+                16 * MAX_RESIDUAL
+            } else {
+                MAX_RESIDUAL
+            };
+            for q in [1, 2, 511, max - 1, max] {
+                for n in [q * d - 1, q * d, q * d + 1] {
+                    assert_eq!(estimate_div(n, d), n / d);
+                }
+            }
+        }
+    }
+
     fn lcg(seed: &mut u32) -> u32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         *seed >> 8
@@ -1190,7 +1337,9 @@ mod tests {
             .map(|_| (lcg(&mut seed) % 21) as i16 - 10)
             .collect();
         let x: Vec<i32> = beats.iter().map(|&v| v as i32).collect();
-        let ltp = choose_ltp(1, &x).expect("periodic subband should use LTP");
+        let ltp = choose_prediction(1, x.clone())
+            .ltp
+            .expect("periodic subband should use LTP");
         assert_eq!(
             ltp.lag % 37,
             0,
@@ -1198,7 +1347,11 @@ mod tests {
             ltp.lag
         );
         let noise_i32: Vec<i32> = noise.iter().map(|&v| v as i32).collect();
-        assert_eq!(choose_ltp(2, &noise_i32), None, "white noise has no period");
+        assert_eq!(
+            choose_prediction(2, noise_i32).ltp,
+            None,
+            "white noise has no period"
+        );
 
         let encoded = round_trip(&[&approx, &beats, &noise]);
         let ltp_flags: Vec<bool> = mode_bytes(&encoded, &[3, 3000, 500])
@@ -1237,7 +1390,7 @@ mod tests {
         let approx = [i16::MIN, i16::MAX];
         round_trip(&[&approx, &wave]);
         let x: Vec<i32> = wave.iter().map(|&v| v as i32).collect();
-        assert!(choose_ltp(1, &x).is_some());
+        assert!(choose_prediction(1, x).ltp.is_some());
     }
 
     #[test]
